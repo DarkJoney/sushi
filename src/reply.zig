@@ -1587,11 +1587,12 @@ test "r173-f-foreign-opener: a finished call whose value spells think tags keeps
     const value = "a <think>b</think> c";
     const leads = [_][]const u8{ "", "<think>plan</think>\n\n", "plan</think>\n\n" };
     var bad: usize = 0;
-    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml }) |dialect| {
+    for (leads, [_]bool{ false, false, true }) |lead, opens| for ([_]?tool_syntax.Dialect{ .function_tag, .arg_key, .dsml, .mistral_args }) |dialect| {
         const call = switch (dialect.?) {
             .function_tag => "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
             .arg_key => "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
             .dsml => "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"write_file\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">a.md</\u{ff5c}DSML\u{ff5c}parameter>\n<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">" ++ value ++ "</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
+            .mistral_args => "<tool_call>write_file[ARGS]{\"path\": \"a.md\", \"content\": \"" ++ value ++ "\"}",
         };
         const text = try std.mem.concat(a, u8, &.{ lead, call });
         defer a.free(text);

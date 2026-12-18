@@ -17,6 +17,7 @@ const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
 const qwen4_loop_fold = @import("qwen4_loop_fold.zig");
 const hy4 = @import("hy4.zig");
 const step5 = @import("step5.zig");
+const nemochonk = @import("nemochonk.zig");
 const trunk = @import("trunk.zig");
 const trunk_stq = @import("trunk_stq.zig");
 const stq_tensor = @import("stq_tensor.zig");
@@ -66,13 +67,20 @@ pub const Subcommand = enum {
     vision,
 };
 
+/// `--experts-mode`: NemoChonk's routed experts kept as the checkpoint's MXFP4 or rounded to STQ.
+pub const ExpertsMode = enum { native, stq };
+
 pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
+    experts_k_given: bool = false,
+    /// NemoChonk only (`--experts-mode`); null: native.
+    experts_mode: ?ExpertsMode = null,
     expert_codebook: format.Codebook = .pair1,
+    expert_codebook_given: bool = false,
     expert_codebook_table: ?*const codebook_tables.Table = null,
     /// Null when the command line does not say: `--trunk stq` then takes SPEC1 `spec1-w15`.
     trunk_codebook: ?format.Codebook = null,
@@ -142,12 +150,13 @@ pub const Target = enum { none, compensated };
 
 pub const Diag = struct { flag: []const u8 = "", subcommand: Subcommand = .top };
 
-const Flag = enum { model, out, experts_k, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
+const Flag = enum { model, out, experts_k, experts_mode, expert_codebook, expert_codebook_table, trunk_codebook, trunk_codebook_table, trunk_k, drafter_k, drafter_experts_k, window, calib, calib_tokens, calib_ids, calib_windows, capture, rate_plan, trunk, trunk_from, fisher_dir, fisher_power, fisher_max_ratio, target, target_boundaries, embed_bits, trunk_bits, trunk_group, batch, factor_precision, pair1_i8_aware, pin_pass, layer_cooldown, cpu_threads };
 
 pub const value_flags = [_]struct { []const u8, Flag }{
     .{ "--model", .model },
     .{ "--out", .out },
     .{ "--experts-k", .experts_k },
+    .{ "--experts-mode", .experts_mode },
     .{ "--expert-codebook", .expert_codebook },
     .{ "--expert-codebook-table", .expert_codebook_table },
     .{ "--trunk-codebook", .trunk_codebook },
@@ -193,7 +202,7 @@ pub const USAGE =
     \\  bento <command> [options]
     \\
     \\commands:
-    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Qwen4, Hy4-Flash, Step-5) into a Sushi STQ pack
+    \\  pack         Convert a source checkpoint (DeepSeek-V4.1, Qwen4, Hy4-Flash, Step-5, NemoChonk) into a Sushi pack
     \\  quant        Quantize 2D/3D .safetensors tensors to STQ (SPEC1 or PAIR1)
     \\  dequant      Reconstruct STQ .safetensors back to BF16, F16, or F32
     \\  verify       Measure per-tensor and weighted NMSE of STQ tensors against a source
@@ -213,7 +222,9 @@ pub const USAGE_PACK =
     \\  Converts a DeepSeek-V4.1, Qwen4, Hy4-Flash, or Step-5-Preview source
     \\  checkpoint (BF16, FP8 block, or MXFP4) into a Sushi STQ pack: routed
     \\  experts in PAIR1 or SPEC1, and every other tensor in the format that
-    \\  model's packs serve. Any other architecture or format is refused by name.
+    \\  model's packs serve. A NemoChonk (Mistral 5 Nano) consolidated
+    \\  checkpoint converts too, its experts kept as MXFP4 or rounded to STQ
+    \\  (--experts-mode). Any other architecture or format is refused by name.
     \\
     \\options:
     \\  --model <dir>         source checkpoint directory
@@ -223,6 +234,13 @@ pub const USAGE_PACK =
     \\                        pair1 (up to 8 for spec1) in steps of 0.125 (default
     \\                        2.5); with --rate-plan, the rate of every layer the
     \\                        plan does not name
+    \\  --experts-mode <native|stq>
+    \\                        NemoChonk only: native (default) keeps the
+    \\                        checkpoint's MXFP4 routed experts byte for byte;
+    \\                        stq rounds them (gate and down, no up) at
+    \\                        --experts-k, which needs --identity-hessian. The
+    \\                        dense weights, MTP head and vision tower are kept
+    \\                        as the checkpoint serves them in both
     \\  --rate-plan <file>    per-expert gate/up and down rates per layer (JSON);
     \\                        a layer is written as rate groups
     \\  --expert-codebook <name>
@@ -256,11 +274,13 @@ pub const USAGE_PACK =
     \\  --calib-ids <file>    calibration token ids (little-endian u32), cut into
     \\                        the windows of --calib-windows (JSON lengths)
     \\  --calib-windows <file>
-    \\  --capture <dir>       DeepSeek-V4.1, Hy4-Flash and Step-5: the calib/
-    \\                        directory of a layer-major calibration capture (rows,
-    \\                        routes and trunk sums); experts default to PAIR1,
-    \\                        the trunk is SPEC1 at --trunk-k (default 4;
-    \\                        Hy4-Flash and Step-5: 6), the head K6
+    \\  --capture <dir>       DeepSeek-V4.1, Hy4-Flash, Step-5 and NemoChonk
+    \\                        (--experts-mode stq): the calib/ directory of a
+    \\                        layer-major calibration capture (rows, routes and
+    \\                        trunk sums; NemoChonk: the experts' rows and
+    \\                        routes); experts default to PAIR1, the trunk is
+    \\                        SPEC1 at --trunk-k (default 4; Hy4-Flash and
+    \\                        Step-5: 6), the head K6
     \\  --trunk <mode>        how the trunk's linears are rounded: gptq (default)
     \\                        rounds each by GPTQ on its inputs as the quantized
     \\                        model computes them, layer by layer, in the
@@ -319,10 +339,10 @@ pub const USAGE_PACK =
     \\                        the pack is the real format and its config says
     \\                        "synthetic": true. Uses pair1 experts; the trunk,
     \\                        drafter, embedding and head are SPEC1 K6
-    \\  --identity-hessian    Hy4-Flash and Step-5 only, a correctness fixture:
-    \\                        every bank is rounded by LDLQ and the trellis search
-    \\                        against an identity Hessian, with no calibration
-    \\                        capture; the config's quant blocks say
+    \\  --identity-hessian    Hy4-Flash, Step-5 and NemoChonk (--experts-mode
+    \\                        stq) only: every bank is rounded by LDLQ and the
+    \\                        trellis search against an identity Hessian, with no
+    \\                        calibration capture; the config's quant blocks say
     \\                        "hessian": "identity"
     \\  --resume              continue an interrupted conversion in --out
     \\  --single-buffer       DeepSeek-V4.1 only: disable inter-layer double-buffered
@@ -1100,14 +1120,21 @@ pub fn parseArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             },
             .experts_k => blk: {
                 o.experts_n = parseExpertsN(v) orelse break :blk true;
+                o.experts_k_given = true;
+                break :blk false;
+            },
+            .experts_mode => blk: {
+                o.experts_mode = std.meta.stringToEnum(ExpertsMode, v) orelse break :blk true;
                 break :blk false;
             },
             .expert_codebook => blk: {
                 o.expert_codebook = parseCodec(v) orelse break :blk true;
+                o.expert_codebook_given = true;
                 break :blk false;
             },
             .expert_codebook_table => blk: {
                 o.expert_codebook_table = parseTable(v) orelse break :blk true;
+                o.expert_codebook_given = true;
                 break :blk false;
             },
             .trunk_codebook => blk: {
@@ -1398,12 +1425,20 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     };
     defer model_dir.close(io);
     const arch = source.identifySourceDir(allocator, io, model_dir) catch |err| {
-        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Qwen4, Hy4-Flash, Step-5-Preview)\n", .{ @errorName(err), opts.model });
+        printOut("bento pack: {s}: {s} is not a checkpoint this tool converts (DeepSeek-V4.1, Qwen4, Hy4-Flash, Step-5-Preview, NemoChonk)\n", .{ @errorName(err), opts.model });
         return err;
     };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const abs_len = try model_dir.realPath(io, &path_buf);
     const model_abs = path_buf[0..abs_len];
+    if (archRefusal(opts, arch)) |text| {
+        printOut("bento pack: {s}\n", .{text});
+        std.process.exit(1);
+    }
+    if (arch == .nemochonk) {
+        if (comptime @hasDecl(host, "nemochonk_canon") and host.has_nemochonk) return convertNemochonk(allocator, io, opts, model_abs);
+        return error.ArchitectureNotConvertible;
+    }
 
     var plan: ?rate_plan.Plan = null;
     defer if (plan) |*p| p.deinit();
@@ -1429,10 +1464,6 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         trunk_abs = trunk_buf[0..try d.realPath(io, &trunk_buf)];
     }
 
-    if (archRefusal(opts, arch)) |text| {
-        printOut("bento pack: {s}\n", .{text});
-        std.process.exit(1);
-    }
     if (arch == .hy_v4_flash) return convertHy4(allocator, io, opts, model_abs, if (plan) |*p| p else null);
     if (arch == .step5_vl) {
         if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
@@ -1520,8 +1551,13 @@ fn printConvertError(err: anyerror, context: []const u8) void {
 /// The refusal of a flag the source's arch does not honor, or null: every flag a convert takes is either used by
 /// that arch's writer or refused by name before anything runs.
 fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
-    if ((opts.synthetic_codes or opts.identity_hessian) and arch != .hy_v4_flash and arch != .step5_vl)
-        return "DevCodesUnsupported (--synthetic-codes and --identity-hessian write Hy4-Flash and Step-5 packs only)";
+    if (opts.experts_mode != null and arch != .nemochonk)
+        return "ExpertsModeNemochonkOnly (--experts-mode picks NemoChonk's routed-expert format)";
+    if (arch == .nemochonk) if (nemochonkRefusal(opts)) |text| return text;
+    if (opts.synthetic_codes and arch != .hy_v4_flash and arch != .step5_vl)
+        return "DevCodesUnsupported (--synthetic-codes writes Hy4-Flash and Step-5 packs only)";
+    if (opts.identity_hessian and arch != .hy_v4_flash and arch != .step5_vl and arch != .nemochonk)
+        return "DevCodesUnsupported (--identity-hessian writes Hy4-Flash, Step-5 and NemoChonk packs only)";
     if (opts.drafter_rate != null and arch != .hy_v4_flash and arch != .deepseek_v41)
         return "DrafterKUnsupported (--drafter-k sets the drafter's rate of Hy4-Flash and DeepSeek-V4.1)";
     if (opts.drafter_experts_n != null and arch != .deepseek_v41)
@@ -1537,13 +1573,38 @@ fn archRefusal(opts: Options, arch: source.Arch) ?[]const u8 {
     return unhonoredFlag(opts, arch);
 }
 
+/// NemoChonk's refusals: native experts take no rounding flag; STQ experts are rounded at a uniform rate against
+/// identity Hessians or a calibration capture's (`sushi kld capture --layer-major`); the trunk is stored as the
+/// checkpoint serves it.
+fn nemochonkRefusal(opts: Options) ?[]const u8 {
+    const native = (opts.experts_mode orelse .native) == .native;
+    const rounding = [_]DriverFlag{
+        .{ .name = "--experts-k", .given = opts.experts_k_given },
+        .{ .name = "--expert-codebook", .given = opts.expert_codebook_given },
+        .{ .name = "--window", .given = opts.window_given },
+        .{ .name = "--identity-hessian", .given = opts.identity_hessian },
+        .{ .name = "--capture", .given = opts.capture.len != 0 },
+        .{ .name = "--batch", .given = opts.batch != (Options{}).batch },
+        .{ .name = "--pin-pass", .given = opts.pin_pass != (Options{}).pin_pass },
+        .{ .name = "--pair1-i8-aware", .given = opts.pair1_i8_aware != (Options{}).pair1_i8_aware },
+    };
+    if (native) for (rounding) |f| if (f.given)
+        return "NemochonkNativeExperts (--experts-mode native keeps the MXFP4 experts as stored, so it takes no --experts-k, --expert-codebook, --window, --identity-hessian, --capture, --batch, --pin-pass or --pair1-i8-aware; use --experts-mode stq)";
+    if (!native and opts.identity_hessian == (opts.capture.len != 0))
+        return "NemochonkStqNeedsHessians (--experts-mode stq rounds against exactly one of --capture <calib dir> (a `sushi kld capture --layer-major` of this checkpoint) and --identity-hessian)";
+    if (opts.rate_plan.len != 0) return "NemochonkRatePlanUnsupported (--rate-plan: NemoChonk experts take one --experts-k)";
+    if (opts.trunk_given and opts.trunk != .stored) return "NemochonkTrunkStored (--trunk: NemoChonk keeps its dense weights as stored; only --trunk stored)";
+    if (opts.trunk_codebook != null or opts.trunk_codebook_table != null) return "NemochonkTrunkStored (--trunk-codebook: NemoChonk keeps its dense weights as stored)";
+    return null;
+}
+
 /// A flag of the generic trunk driver, or of the calibration it builds, with whether `opts` gave it.
 const DriverFlag = struct { name: []const u8, given: bool };
 
 /// The refusal of a flag only the generic driver reads, given to a writer that never calls it; `--calib*` is built
 /// for Qwen alone, and `--capture` is read by the Hy4-Flash, DeepSeek-V4.1 and Step-5 writers alone.
 fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
-    const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl;
+    const own_writer = arch == .hy_v4_flash or arch == .deepseek_v41 or arch == .step5_vl or arch == .nemochonk;
     const flags = [_]DriverFlag{
         .{ .name = "--layer-cooldown", .given = opts.layer_cooldown != 0 },
         .{ .name = "--fisher-dir", .given = opts.fisher_dir.len != 0 and arch != .deepseek_v41 },
@@ -1552,7 +1613,7 @@ fn unhonoredFlag(opts: Options, arch: source.Arch) ?[]const u8 {
         .{ .name = "--trunk-bits", .given = opts.trunk_bits != null },
         .{ .name = "--trunk-group", .given = opts.trunk_group != null },
         .{ .name = "--factor-precision", .given = opts.factor_precision != .f64 and arch != .deepseek_v41 },
-        .{ .name = "--trunk", .given = (opts.trunk_given or opts.trunk != .gptq) and !(opts.trunk == .stq and opts.trunk_k_given) },
+        .{ .name = "--trunk", .given = (opts.trunk_given or opts.trunk != .gptq) and !(opts.trunk == .stq and opts.trunk_k_given) and !(arch == .nemochonk and opts.trunk == .stored) },
     };
     if (own_writer) for (flags) |f| if (f.given) return driverFlagRefusal(f.name);
     const calib_flags = [_]DriverFlag{
@@ -1799,6 +1860,51 @@ fn convertHy4(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs
     printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({d} rate groups), {d} trunk banks, {d} tensors as stored, {d} Engram tables cloned, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, summary.expert_groups, summary.trunk_banks, summary.stored, summary.engram_tables, summary.bytes_written });
     if (opts.resuming) printOut("resumed: kept {d} expert layers and {d} trunk, drafter or globals shards of {s}\n", .{ summary.experts_resumed, summary.units_resumed, summary.revision() });
     if (opts.capture.len > 0) printOut("against the identity: {d} banks the capture taps no input of (the embedding, the DFly2 drafter), {d} banks under {d} rows\n", .{ summary.untapped_banks, summary.short_banks, hy4.default_min_rows });
+}
+
+fn convertNemochonk(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8) !void {
+    const experts: nemochonk.Experts = switch (opts.experts_mode orelse .native) {
+        .native => .native,
+        .stq => .{ .stq = .{ .rate = .{ .n = opts.experts_n }, .dec = .{ .codebook = opts.expert_codebook, .window = opts.window, .table = codebook_tables.index(opts.expert_codebook_table.?) } } },
+    };
+    // Dev lever: write only these blocks' routed experts (comma list), for a one-layer timing.
+    var only = std.ArrayList(u32).empty;
+    defer only.deinit(allocator);
+    if (std.c.getenv("SUSHI_ENCODER_NEMOCHONK_BLOCKS")) |raw| {
+        var it = std.mem.splitScalar(u8, std.mem.span(raw), ',');
+        while (it.next()) |part| try only.append(allocator, try std.fmt.parseInt(u32, std.mem.trim(u8, part, " "), 10));
+    }
+    var cap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cap_abs: []const u8 = "";
+    if (opts.capture.len > 0) {
+        var cap = std.Io.Dir.cwd().openDir(io, opts.capture, .{}) catch |err| {
+            printOut("bento pack: cannot open --capture {s}: {s}\n", .{ opts.capture, @errorName(err) });
+            return err;
+        };
+        defer cap.close(io);
+        cap_abs = cap_buf[0..try cap.realPath(io, &cap_buf)];
+    }
+    pool.setCpuCap(opts.cpu_threads);
+    const started = std.Io.Timestamp.now(io, .awake);
+    const summary = nemochonk.run(allocator, io, .{
+        .model_dir = model_abs,
+        .out_dir = opts.out,
+        .experts = experts,
+        .capture_dir = cap_abs,
+        .batch = opts.batch,
+        .pin_pass = opts.pin_pass,
+        .pair1_i8_aware = opts.pair1_i8_aware,
+        .only_blocks = if (only.items.len > 0) only.items else null,
+        .resuming = opts.resuming,
+        .version = version,
+    }, .{ .write = progress }) catch |err| {
+        printConvertError(err, "nemochonk");
+        return err;
+    };
+    const secs = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
+    printOut("wrote pack {s} into {s} in {d:.1} s: {d} expert layers ({s}), {d} tensors as served, {d} shards, {d} bytes written\n", .{ summary.revision(), opts.out, secs, summary.expert_layers, @tagName(experts), summary.tensors, summary.shards, summary.bytes_written });
+    if (opts.resuming) printOut("resumed: kept {d} shards of {s}\n", .{ summary.shards_resumed, summary.revision() });
+    if (opts.capture.len > 0) printOut("capture of {d} tokens: {d} expert banks under {d} routed rows rounded against the identity\n", .{ summary.calib_tokens, summary.short_banks, @import("stq_driver.zig").default_min_rows });
 }
 
 fn convertStep5(allocator: std.mem.Allocator, io: std.Io, opts: Options, model_abs: []const u8, plan: ?*const rate_plan.Plan) !void {
@@ -2349,6 +2455,37 @@ test "convert cli: a flag the source's arch does not honor, --trunk-from among t
     try t.expect(std.mem.startsWith(u8, archRefusal(o, .hy_v4_flash).?, "DrafterExpertsKDsv41Only"));
     try t.expect(archRefusal(o, .deepseek_v41) == null);
     try t.expect(archRefusal(.{}, .hy_v4_flash) == null);
+}
+
+test "convert cli: NemoChonk's native experts take no rounding flag, STQ experts need one of --identity-hessian and --capture, and --experts-mode is NemoChonk's alone" {
+    const t = std.testing;
+    const base = [_][]const u8{ "pack", "--model", "m", "--out", "o" };
+    const stq = base ++ [_][]const u8{ "--experts-mode", "stq", "--identity-hessian" };
+    try t.expectEqual(@as(?ExpertsMode, null), (try expectParse(&base)).experts_mode);
+    try t.expectError(error.BadFlagValue, expectParse(&(base ++ [_][]const u8{ "--experts-mode", "bf16" })));
+    const cap = base ++ [_][]const u8{ "--experts-mode", "stq", "--capture", "c" };
+    for ([_][]const []const u8{ &base, &(base ++ [_][]const u8{ "--trunk", "stored" }), &(base ++ [_][]const u8{ "--experts-mode", "native", "--resume" }), &stq, &(stq ++ [_][]const u8{ "--experts-k", "2.25", "--pin-pass", "32", "--batch", "4" }), &cap }) |args| {
+        try t.expect(archRefusal(try expectParse(args), .nemochonk) == null);
+    }
+    const rows = [_]struct { args: []const []const u8, want: []const u8 }{
+        .{ .args = &(base ++ [_][]const u8{ "--experts-k", "3" }), .want = "NemochonkNativeExperts" },
+        .{ .args = &(base ++ [_][]const u8{ "--expert-codebook", "spec1" }), .want = "NemochonkNativeExperts" },
+        .{ .args = &(base ++ [_][]const u8{"--identity-hessian"}), .want = "NemochonkNativeExperts" },
+        .{ .args = &(base ++ [_][]const u8{ "--pin-pass", "32" }), .want = "NemochonkNativeExperts" },
+        .{ .args = &(base ++ [_][]const u8{ "--experts-mode", "stq" }), .want = "NemochonkStqNeedsHessians" },
+        .{ .args = &(stq ++ [_][]const u8{ "--capture", "c" }), .want = "NemochonkStqNeedsHessians" },
+        .{ .args = &(base ++ [_][]const u8{ "--capture", "c" }), .want = "NemochonkNativeExperts" },
+        .{ .args = &(stq ++ [_][]const u8{ "--rate-plan", "p.json" }), .want = "NemochonkRatePlanUnsupported" },
+        .{ .args = &(base ++ [_][]const u8{ "--trunk", "stq", "--trunk-k", "6" }), .want = "NemochonkTrunkStored" },
+        .{ .args = &(base ++ [_][]const u8{ "--trunk", "gptq" }), .want = "NemochonkTrunkStored" },
+        .{ .args = &(base ++ [_][]const u8{"--synthetic-codes"}), .want = "DevCodesUnsupported" },
+        .{ .args = &(base ++ [_][]const u8{ "--calib", "c.txt" }), .want = "FlagUnsupported (--calib " },
+        .{ .args = &(base ++ [_][]const u8{ "--layer-cooldown", "5" }), .want = "FlagUnsupported (--layer-cooldown " },
+    };
+    for (rows) |row| try t.expect(std.mem.startsWith(u8, archRefusal(try expectParse(row.args), .nemochonk) orelse return error.TestUnexpectedResult, row.want));
+    for ([_]source.Arch{ .step5_vl, .hy_v4_flash, .deepseek_v41, .qwen4_exp }) |arch| {
+        try t.expect(std.mem.startsWith(u8, archRefusal(try expectParse(&(base ++ [_][]const u8{ "--experts-mode", "native" })), arch).?, "ExpertsModeNemochonkOnly"));
+    }
 }
 
 test "convert cli: a flag only the generic driver reads is refused on the Hy4-Flash and DeepSeek-V4.1 writers" {

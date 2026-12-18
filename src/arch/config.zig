@@ -25,7 +25,8 @@ pub const CostLayout = @import("../round_cost.zig").Layout;
 /// first two are banks under the checkpoint's `language_model.model.layers.` and `model.layers.` nesting.
 /// `fused_banks`: fused BF16 banks `model.layers.L.mlp.experts.{gate_up,down}_proj` in every routed layer.
 /// `split_bf16_banks`: 3 separate 3D BF16 banks `model.layers.L.moe.{gate,up,down}_proj.weight` per routed layer.
-pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks };
+/// `mxfp4_w12`: two-projection MXFP4 experts (`w1`, `w2`), as raw individual source tensors or stacked native banks.
+pub const ExpertSource = enum { none, language_model_banks, flat_banks, individual_source, mxfp4_w123, fused_banks, split_bf16_banks, mxfp4_w12 };
 
 /// Constants an arch states about its config; the defaults are what an arch with nothing special says.
 pub const Facts = struct {
@@ -386,6 +387,38 @@ pub fn parseFamily(config: *model.ModelConfig, tag: Tag, root: std.json.ObjectMa
     switch (tag) {
         inline else => |t| try registry.Mod(t).parseConfig(config, root, cfg_obj),
     }
+}
+
+/// The `config.json` text of `dir`, or, when a release ships none, the canonical config an arch derives from its raw
+/// `params.json` (the arch's `configFromParams`). `error.FileNotFound` when neither is there. Caller owns the bytes.
+pub fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, limit: std.Io.Limit) ![]u8 {
+    if (dir.readFileAlloc(io, "config.json", allocator, limit)) |raw| return raw else |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    }
+    const params = try dir.readFileAlloc(io, "params.json", allocator, limit);
+    defer allocator.free(params);
+    inline for (comptime std.meta.tags(Tag)) |t| {
+        if (comptime @hasDecl(registry.Mod(t), "configFromParams")) {
+            if (try registry.Mod(t).configFromParams(allocator, params)) |text| return text;
+        }
+    }
+    return error.FileNotFound;
+}
+
+/// `readConfigFile` of the absolute `model_dir`.
+pub fn readConfigPath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, limit: std.Io.Limit) ![]u8 {
+    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
+    defer dir.close(io);
+    return readConfigFile(io, allocator, dir, limit);
+}
+
+/// Whether `dir` holds a `config.json` or a raw `params.json` some arch reads as one.
+pub fn hasConfigFile(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
+    if (dir.statFile(io, "config.json", .{})) |st| return st.kind == .file else |_| {}
+    const text = readConfigFile(io, allocator, dir, .limited(1 << 20)) catch return false;
+    allocator.free(text);
+    return true;
 }
 
 /// What the arch adds once the pack directory is known (paths, environment).

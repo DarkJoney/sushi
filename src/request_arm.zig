@@ -37,9 +37,9 @@ pub fn promptOpensThink(
     prompt_ids: []const u32,
 ) bool {
     if (prompt_ids.len == 0) return false;
-    const open = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER) orelse
+    const open = thinkOpenerId(allocator, tok) orelse
         return promptTailOpensThink(allocator, tok, prompt_ids);
-    const close = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
+    const close = thinkCloserId(allocator, tok);
     var cut: [think_tags.turn_boundaries.len]?u32 = undefined;
     for (think_tags.turn_boundaries, 0..) |text, i| cut[i] = tok.specialTokenId(text);
     // Walk back to the last marker so a filled turn (e.g. a long reminder standing inside `<think>`)
@@ -75,6 +75,17 @@ pub fn atomicTokenId(allocator: std.mem.Allocator, tok: *const Tokenizer, text: 
     const ids = tok.encode(allocator, text) catch return null;
     defer allocator.free(ids);
     return if (ids.len == 1) ids[0] else null;
+}
+
+/// The think opener's one token: `<think>`'s, else the pair the tokenizer carries under its own spelling (Mistral's
+/// `[THINK]`), which a reply reads as `<think>` (`reply_tags.thinkTokens`).
+pub fn thinkOpenerId(allocator: std.mem.Allocator, tok: *const Tokenizer) ?u32 {
+    return atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER) orelse if (reply_tags.thinkTokens(tok)) |t| t.open else null;
+}
+
+/// The think closer's one token, as `thinkOpenerId` finds the opener's (Mistral's `[/THINK]`).
+pub fn thinkCloserId(allocator: std.mem.Allocator, tok: *const Tokenizer) ?u32 {
+    return atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) orelse if (reply_tags.thinkTokens(tok)) |t| t.close else null;
 }
 
 /// Qwen's own thinking-budget recipe: the model is told time is up, then the
@@ -138,11 +149,11 @@ fn thinkBoundWithBudget(
     announce: bool,
 ) ?decode_constraints.ThinkBound {
     if (!enable_thinking or !model_loaded) return null;
-    const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) orelse {
+    const closer = thinkCloserId(allocator, tok) orelse {
         if (announce) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
         return null;
     };
-    const opener = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
+    const opener = thinkOpenerId(allocator, tok);
     const opened = promptOpensThink(allocator, tok, prompt_ids);
     if (opener == null and !opened) return null;
 
@@ -192,8 +203,8 @@ pub fn armCallForce(
         return null;
     };
     defer text.deinit(allocator);
-    const closer = atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER);
-    const opener = atomicTokenId(allocator, tok, think_tags.BARE_THINK_OPENER);
+    const closer = thinkCloserId(allocator, tok);
+    const opener = thinkOpenerId(allocator, tok);
     const phase: decode_constraints.CallForce.Phase = if (promptOpensThink(allocator, tok, prompt_ids)) blk: {
         if (closer == null) {
             log.info("  [tool-choice] forced call is prompt-only: the think closer is not one token\n", .{});
@@ -317,7 +328,7 @@ pub fn resolveReasoningProtocol(
             } else {
                 const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
                 var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                const close = reply_tags.thinkCloserOf(opener) orelse std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
                 if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
             }
         },
@@ -807,4 +818,48 @@ test "L-84: finishDetailsField emits timeout beside length and gates it off non-
     try std.testing.expectEqualStrings("", finishDetailsField("tool_calls", "timeout"));
     try std.testing.expectEqualStrings("", finishDetailsField("client_disconnect", "timeout"));
     try std.testing.expectEqualStrings("", finishDetailsField("length", "repetition_loop"));
+}
+
+test "mistral think tokens: a reasoning budget, a loop close and a forced call's opener phase resolve [THINK] and [/THINK]" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" });
+    defer deinitTestTokenizer(&tok);
+    const open = tok.special_tokens.get("[THINK]").?;
+    const close = tok.special_tokens.get("[/THINK]").?;
+    var config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/mistral_spelling_chat_template.jinja"), .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = a };
+    try config.compile();
+    defer config.dropCompiled();
+    const tools =
+        \\[{"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}]
+    ;
+    const messages = [_]chat_mod.Message{.{ .role = "user", .content = "What time is it?" }};
+    const rendered = try chat_mod.renderChatTemplate(a, &messages, &config, tools, null, true, null, false);
+    defer a.free(rendered);
+    const prompt_ids = try tok.encode(a, rendered);
+    defer a.free(prompt_ids);
+    try std.testing.expect(!promptOpensThink(a, &tok, prompt_ids));
+
+    for ([_]?decode_constraints.ThinkBound{
+        armThinkBound(a, true, &config, &tok, prompt_ids, true, 16),
+        loopCloseBound(a, true, &config, &tok, prompt_ids, true),
+    }) |maybe| {
+        const bound = maybe orelse return error.ThinkBoundNotArmed;
+        defer a.free(bound.forced);
+        try std.testing.expectEqual(@as(?u32, open), bound.opener_id);
+        try std.testing.expectEqual(close, bound.closer_id);
+        // The template writes nothing between `[/THINK]` and the answer: the closer ends what is committed.
+        try std.testing.expectEqual(close, bound.forced[bound.forced.len - 1]);
+    }
+
+    var cf = armCallForce(a, &tok, &config, prompt_ids, true, .{ .named = "get_time" }, tools) orelse return error.ForceNotArmed;
+    defer cf.deinit(a);
+    try std.testing.expectEqual(decode_constraints.CallForce.Phase.open, cf.phase);
+    try std.testing.expectEqual(open, cf.opener[0]);
+    try std.testing.expectEqual(@as(?u32, close), cf.closer_id);
+    const call = try tok.encode(a, "[TOOL_CALLS]get_time[ARGS]");
+    defer a.free(call);
+    try std.testing.expectEqualSlices(u32, call, cf.forced);
+    try std.testing.expectEqual(tok.special_tokens.get("[TOOL_CALLS]").?, noneCallOpener(a, &tok, &config) orelse return error.OpenerNotFound);
 }

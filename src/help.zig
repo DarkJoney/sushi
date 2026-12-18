@@ -496,12 +496,11 @@ fn thinkRefusalFor(comptime t: registry.Tag) []const u8 {
                 break :blk out;
             },
             .fixed => |arms| blk: {
-                if (arms.len == 0 or arms[0].effort != .off) {
-                    @compileError(@tagName(t) ++ ": fixed effort offer must begin with .off");
-                }
+                if (arms.len == 0) @compileError(@tagName(t) ++ ": fixed effort offer has no arm");
                 const words = flagsOf(t).think_refusal;
-                if (std.mem.indexOf(u8, words, "off") == null) {
-                    @compileError(@tagName(t) ++ ": fixed effort think_refusal must name 'off'");
+                // An offer with an off arm says so; one without never claims it.
+                if ((std.mem.indexOf(u8, words, "off") != null) != (arms[0].effort == .off)) {
+                    @compileError(@tagName(t) ++ ": fixed effort think_refusal must name 'off' exactly when the offer begins with .off");
                 }
                 break :blk words;
             },
@@ -673,13 +672,13 @@ test "--help is byte for byte what it has always printed, every arch built" {
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 7) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
-        "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), and step5_vl (Step-5)",
+        "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), step5_vl (Step-5), and nemochonk (NemoChonk)",
         packs.served_list,
     );
-    try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
-    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
+    try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash, step5_vl or nemochonk", packs.served_types_or);
+    try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on), NemoChonk low|high|max", think_values);
     try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", known_commands);
 }

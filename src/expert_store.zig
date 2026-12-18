@@ -125,7 +125,8 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// `bf16_split` holds three separate 3D BF16 banks (`model.layers.L.moe.{gate,up,down}_proj.weight`).
 /// `mxfp4_w123` is `mxfp4_individual` under DeepSeek's names (`layers.L.ffn.experts.E.w1|w3|w2`, `.scale`),
 /// with routed experts in every layer.
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, fp8_individual };
+/// `mxfp4_w12` is a two-projection MXFP4 bank (`gate_proj` then `down_proj`, no `up_proj`): a non-gated expert.
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, fp8_individual, mxfp4_w12 };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -561,6 +562,8 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
         .mxfp4_individual => parseMxfp4IndividualKey(key) == .valid,
         .mxfp4_w123 => parseW123Key(key) == .valid,
+        .mxfp4_w12 => ((std.mem.startsWith(u8, key, "layers.") or std.mem.startsWith(u8, key, "mtp_layers.")) and std.mem.indexOf(u8, key, ".experts.") != null) or
+            ((std.mem.startsWith(u8, key, "model.layers.") or std.mem.startsWith(u8, key, "mtp.layer.")) and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null),
     };
 }
 

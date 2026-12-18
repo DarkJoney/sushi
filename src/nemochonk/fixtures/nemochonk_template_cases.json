@@ -1,0 +1,676 @@
+{
+ "generator": "tests/dump_nemochonk_template.py: mistral_common encode_chat_completion (v15)",
+ "cases": [
+  {
+   "label": "system and user, effort omitted",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    5123,
+    24966,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    4420,
+    4
+   ]
+  },
+  {
+   "label": "effort low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "low",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "effort high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "high",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "effort max",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "tools": null,
+   "effort": "max",
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "tools with a user turn",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    54892,
+    1320,
+    13125,
+    1063,
+    4
+   ]
+  },
+  {
+   "label": "assistant history with reasoning and a tool round",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are helpful."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "I should call the tool.",
+     "tool_calls": [
+      {
+       "id": "abc123XYZ",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "abc123XYZ",
+     "content": "{\"temp\": 21}"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 21 degrees.",
+     "reasoning_content": "The tool says 21."
+    },
+    {
+     "role": "user",
+     "content": "Thanks!"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][THINK]I should call the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp\": 21}[/TOOL_RESULTS][THINK]The tool says 21.[/THINK]It is 21 degrees.</s>[INST]Thanks![/INST]",
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    30469,
+    1046,
+    18,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    54892,
+    1320,
+    13125,
+    1063,
+    4,
+    34,
+    1073,
+    3482,
+    4811,
+    1327,
+    6689,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    2,
+    7,
+    3745,
+    10338,
+    1557,
+    1032,
+    2466,
+    1125,
+    8,
+    34,
+    2599,
+    6689,
+    11364,
+    1032,
+    2466,
+    1046,
+    35,
+    8088,
+    1460,
+    1032,
+    2466,
+    33693,
+    1046,
+    2,
+    3,
+    30839,
+    1033,
+    4
+   ]
+  },
+  {
+   "label": "parallel tool calls",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Paris and Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "aaaaaaaa1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      },
+      {
+       "id": "bbbbbbbb2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "aaaaaaaa1",
+     "content": "20"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "bbbbbbbb2",
+     "content": "25"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather of a city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "effort": null,
+   "want": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather of a city\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Paris and Rome?[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]20[/TOOL_RESULTS][TOOL_RESULTS]25[/TOOL_RESULTS]",
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    54892,
+    1398,
+    1263,
+    11205,
+    1588,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    65852,
+    1413,
+    32709,
+    1063,
+    4,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    1806,
+    8,
+    7,
+    1964,
+    8
+   ]
+  },
+  {
+   "label": "unicode and digits",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Bonjour à tous! 1234567 Ünïcödé 東京 🙂"
+    }
+   ],
+   "tools": null,
+   "effort": null,
+   "want": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Bonjour à tous! 1234567 Ünïcödé 東京 🙂[/INST]",
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    78892,
+    1856,
+    10504,
+    1033,
+    1032,
+    1049,
+    16557,
+    28299,
+    76640,
+    143135,
+    1792,
+    53480,
+    179438,
+    116324,
+    4
+   ]
+  }
+ ]
+}

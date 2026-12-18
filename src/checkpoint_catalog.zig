@@ -1,4 +1,4 @@
-//! Immutable single-pass checkpoint catalog: reads `model.safetensors.index.json` (or discovers
+//! Immutable single-pass checkpoint catalog: reads the shard index (`index_names`) (or discovers
 //! `*.safetensors`), stats and parses every shard's safetensors header ONCE via `safetensors.zig`
 //! (in parallel across shards when > 1 shard, bounded worker count, closing each fd immediately so
 //! large sharded checkpoints never exhaust `RLIMIT_NOFILE`), and exposes verified shard metadata,
@@ -16,6 +16,8 @@ const Allocator = std.mem.Allocator;
 
 pub const MAX_DIMS: usize = 8;
 pub const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+/// The shard index a checkpoint may carry, in precedence order: Hugging Face's, then Mistral's consolidated one.
+pub const index_names = [_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" };
 const MAX_PARSE_WORKERS: usize = 8;
 
 /// Instrumentation counters for regression tests proving zero redundant opens/header parses.
@@ -75,7 +77,7 @@ pub const OpenOptions = struct {
     /// When true (the default), every tensor in every shard header must satisfy `data_start + hi <= file_size`.
     /// Only callers that enforce per-kept-tensor bounds on skipped-tensor checkpoints (e.g. MTP-off loads) pass false.
     strict_file_bounds: bool = true,
-    /// When true, fail with `error.FileNotFound` immediately if `model.safetensors.index.json` is absent
+    /// When true, fail with `error.FileNotFound` immediately if no `index_names` file is present
     /// (never falling back to directory scan).
     require_index: bool = false,
     /// When true, reject any selected `weight_map` shard filename that is empty, `".."`, or contains `/` or `\`
@@ -352,11 +354,13 @@ fn openFilteredDirImpl(
     var subdir_names_list: std.ArrayList([]const u8) = .empty;
     var missing_list: std.ArrayList([]const u8) = .empty;
 
-    // 1. Read and parse `model.safetensors.index.json` once when present.
-    const index_raw: ?[]u8 = dir.readFileAlloc(io, "model.safetensors.index.json", aa, .limited(MAX_INDEX_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => if (opts.require_index) return error.FileNotFound else null,
-        else => return err,
-    };
+    // 1. Read and parse the first of `index_names` present, once.
+    const index_raw: ?[]u8 = for (index_names) |name| {
+        if (dir.readFileAlloc(io, name, aa, .limited(MAX_INDEX_BYTES))) |raw| break raw else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+    } else if (opts.require_index) return error.FileNotFound else null;
 
     if (index_raw) |raw| {
         cat.index_raw = raw;
@@ -716,6 +720,34 @@ test "checkpoint catalog: opens single-shard and multi-shard checkpoints once, p
         try testing.expectEqual(safetensors.WireDtype.f32, shared.wire_dtype);
         try testing.expectEqual(@as(u64, 8), shared.nbytes);
     }
+}
+
+test "checkpoint catalog: a Mistral consolidated index is the index when no Hugging Face one exists" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeRawShard(tmp.dir, "consolidated-00001-of-00002.safetensors", "{\"layers.0.w\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+    try writeRawShard(tmp.dir, "consolidated-00002-of-00002.safetensors", "{\"norm.weight\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+    try tmp.dir.writeFile(io, .{ .sub_path = "stray.safetensors", .data = "not a safetensors file" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data = "{\"metadata\":{},\"weight_map\":{\"layers.0.w\":\"consolidated-00001-of-00002.safetensors\",\"norm.weight\":\"consolidated-00002-of-00002.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpDirPath(&tmp, &pbuf);
+    var cat = try CheckpointCatalog.openWithOptions(a, io, root, .{ .require_index = true });
+    defer cat.deinit();
+    try testing.expect(cat.uses_index);
+    try testing.expectEqual(@as(usize, 2), cat.shards.len);
+    try testing.expectEqualStrings("consolidated-00002-of-00002.safetensors", cat.weight_map.get("norm.weight").?);
+    try testing.expectEqual(safetensors.WireDtype.u8, cat.get("layers.0.w").?.wire_dtype);
+
+    // A Hugging Face index beside it wins.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"norm.weight\":\"consolidated-00002-of-00002.safetensors\"}}" });
+    var hf = try CheckpointCatalog.open(a, io, root);
+    defer hf.deinit();
+    try testing.expectEqual(@as(usize, 1), hf.shards.len);
 }
 
 test "checkpoint catalog: rejects hi - lo != nbytes, truncated shards, oversized headers, and overflows cleanly" {

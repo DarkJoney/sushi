@@ -11,6 +11,7 @@ const segment_cache_mod = @import("segment_cache.zig");
 const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
+const tekken = @import("tokenizer_tekken.zig");
 
 /// What a compiled chat template may print (`reservedOutputIds`).
 pub const TemplateFacts = template_engine.Facts;
@@ -21,6 +22,9 @@ pub const TemplatePrinting = struct {
     /// Renders of an assistant turn, each from the first byte of its generation prompt. An added token the turn starts
     /// with opens it; an added token after that is printed inside a turn.
     turns: []const []const u8,
+    /// Renders of an assistant turn whose generation prompt adds nothing (Mistral's ends at `[/INST]`): the model
+    /// writes its first byte, so every added token in one is printed inside a turn.
+    open_turns: []const []const u8 = &.{},
     /// The same renders' text before those turns.
     outside: []const []const u8,
 };
@@ -271,6 +275,14 @@ pub const Tokenizer = struct {
     word_rules: WordRules = .legacy,
     /// HF BPE `ignore_merges`: a word the vocab holds whole is that one token, before any merge.
     ignore_merges: bool = false,
+    /// BPE by vocab rank (Tekken, tiktoken): merge the adjacent pair whose joined bytes are the lowest-id vocab token,
+    /// with no merge list. Regular ids rise with rank.
+    rank_bpe: bool = false,
+    /// Pieces split by the Tekken v15 grammar (`tokenizer_tekken.preTokenize`) instead of `pretok_style`.
+    tekken_split: bool = false,
+    /// Media placeholder ids the tokenizer file names (Tekken `[IMG]`, `[IMG_BREAK]`, `[IMG_END]`), 0 for none:
+    /// `bindTemplate` reserves them beside the config's.
+    media_placeholders: [3]u32 = @splat(0),
     /// tokenizer.json declares an NFC `normalizer`: request text is composed before it is encoded (`encodeSpans`);
     /// assistant and template text keep their bytes, so a reply's text re-encodes to the ids it was generated as.
     nfc_input: bool = false,
@@ -557,7 +569,7 @@ pub const Tokenizer = struct {
         if (self.piece_memo.len > 0) self.allocator.free(self.piece_memo);
         self.piece_memo = &.{};
 
-        if (!self.useStdByteMap()) return;
+        if (!self.useStdByteMap() or self.rank_bpe) return;
         var built = try IdBpeIndex.init(self, self.allocator);
         errdefer if (built) |*b| b.deinit(self.allocator);
         var memo: []PieceMemoSlot = &.{};
@@ -642,7 +654,7 @@ pub const Tokenizer = struct {
             try blocked.appendSlice(self.allocator, reserved.items);
             try blocked.appendSlice(self.allocator, stop_ids);
         }
-        for (media_ids) |id| if (id != 0) {
+        for ([_][]const u32{ media_ids, &self.media_placeholders }) |ids| for (ids) |id| if (id != 0) {
             try reserved.append(self.allocator, id);
             try blocked.append(self.allocator, id);
         };
@@ -682,6 +694,10 @@ pub const Tokenizer = struct {
             }
             it = self.special_tokens.iterator();
             while (it.next()) |e| if (e.key_ptr.len > 0 and std.mem.indexOf(u8, body, e.key_ptr.*) != null) try inside.put(allocator, e.value_ptr.*, {});
+        }
+        for (p.open_turns) |turn| {
+            var it = self.special_tokens.iterator();
+            while (it.next()) |e| if (e.key_ptr.len > 0 and std.mem.indexOf(u8, turn, e.key_ptr.*) != null) try inside.put(allocator, e.value_ptr.*, {});
         }
         for (p.outside) |text| {
             var it = self.special_tokens.iterator();
@@ -786,6 +802,8 @@ pub const Tokenizer = struct {
             @backingInt(self.word_rules),
             @intFromBool(self.ignore_merges),
             @intFromBool(self.nfc_input),
+            @intFromBool(self.rank_bpe),
+            @intFromBool(self.tekken_split),
         };
         h.update(&flags);
         h.update(std.mem.sliceAsBytes(self.assistant_blocked));
@@ -1101,7 +1119,9 @@ pub const Tokenizer = struct {
         // never retains pointers past `text`'s lifetime.
         scratch.words.clearRetainingCapacity();
         defer scratch.words.clearRetainingCapacity();
-        if (self.pretok_style == .gpt2) {
+        if (self.tekken_split) {
+            try tekken.preTokenize(allocator, text, &scratch.words);
+        } else if (self.pretok_style == .gpt2) {
             try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &scratch.words);
         } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &scratch.words);
 
@@ -2373,12 +2393,15 @@ pub const Tokenizer = struct {
         return self.merge_ranks.get(pair);
     }
 
+    /// The rank of joining adjacent symbols `input[from..split]` and `input[split..to]`: their merge's rank, or under
+    /// `rank_bpe` the id of the joined token.
+    inline fn joinRank(self: *const Tokenizer, input: []const u8, from: usize, split: usize, to: usize) ?u32 {
+        if (self.rank_bpe) return self.vocab.get(input[from..to]);
+        return self.mergeRank(.{ .left = input[from..split], .right = input[split..to] });
+    }
+
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
-        const pair = MergePair{
-            .left = input[nodes[l].start..nodes[l].end],
-            .right = input[nodes[r].start..nodes[r].end],
-        };
-        if (self.mergeRank(pair)) |rank| {
+        if (self.joinRank(input, nodes[l].start, nodes[r].start, nodes[r].end)) |rank| {
             try heap.push(allocator, .{ .rank = rank, .left = l, .right = r, .lver = nodes[l].ver, .rver = nodes[r].ver });
         }
     }
@@ -2394,7 +2417,7 @@ pub const Tokenizer = struct {
         const after = live & ~(bit | (bit - 1));
         const left = 15 - @clz(before | 1);
         const right = if (after == 0) input.len else @ctz(after);
-        return self.mergeRank(.{ .left = input[left..split], .right = input[split..right] }) orelse no_rank;
+        return self.joinRank(input, left, split, right) orelse no_rank;
     }
 
     fn mergeShort(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8, out: *std.ArrayList(u32)) !void {
@@ -3037,7 +3060,8 @@ pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
             const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{model_dir});
             defer allocator.free(compat);
             break :blk std.Io.Dir.openFileAbsolute(io, compat, .{}) catch |cerr| switch (cerr) {
-                error.NotDir => return error.FileNotFound,
+                // A Mistral release ships its vocabulary as `tekken.json` alone.
+                error.NotDir, error.FileNotFound => return loadTekken(io, allocator, model_dir),
                 else => return cerr,
             };
         },
@@ -3119,12 +3143,164 @@ fn appendJsonEscapedTok(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
     };
 }
 
-/// Try the fast `tokenizer.json` format, falling back to slow vocab.json+merges.txt.
+/// Try the fast `tokenizer.json` format, then Tekken's `tekken.json`, falling back to slow vocab.json+merges.txt.
 pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     return loadTokenizer(io, allocator, model_dir) catch |e| {
-        if (e == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
-        return e;
+        if (e != error.FileNotFound) return e;
+        return loadTokenizerSlow(io, allocator, model_dir);
     };
+}
+
+/// mistral_common's names for the image placeholders, reserved from sampling.
+const tekken_media_names = [_][]const u8{ "[IMG]", "[IMG_BREAK]", "[IMG_END]" };
+
+/// A Tekken file (`tekken.json`, Mistral's tiktoken format) as parsed: unknown keys (`image`, `model_settings_builder`,
+/// a vocab row's `token_str`) are skipped.
+const TekkenFile = struct {
+    config: struct {
+        pattern: []const u8,
+        default_vocab_size: u32,
+        default_num_special_tokens: u32,
+        version: []const u8 = "",
+    },
+    vocab: []const struct { rank: u32, token_bytes: []const u8 },
+    special_tokens: ?[]const struct { rank: u32, token_str: []const u8, is_control: bool } = null,
+};
+
+fn badTekken(comptime what: []const u8, args: anytype) error{InvalidTekkenJson} {
+    log.err("[load] tekken.json " ++ what ++ "\n", args);
+    return error.InvalidTekkenJson;
+}
+
+fn tekkenTokenBytes(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), b64: []const u8) ![]const u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(b64) catch return badTekken("has a token_bytes that is not base64", .{});
+    try buf.resize(allocator, n);
+    dec.decode(buf.items, b64) catch return badTekken("has a token_bytes that is not base64", .{});
+    return buf.items;
+}
+
+/// Reads `model_dir/tekken.json`; `error.FileNotFound` when there is none.
+pub fn loadTekken(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
+    const path = try std.fmt.allocPrint(allocator, "{s}/tekken.json", .{model_dir});
+    defer allocator.free(path);
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader_state = file.reader(io, &read_buf);
+    const content = try reader_state.interface.allocRemaining(allocator, .limited(256 * 1024 * 1024));
+    defer allocator.free(content);
+    return parseTekkenContent(io, allocator, content);
+}
+
+/// A Tekken document as a `Tokenizer`, by mistral_common's `Tekkenizer` rules: the regular vocab is cut to its first
+/// `default_vocab_size - default_num_special_tokens` entries, each rank equal to its place and the first 256 the
+/// single bytes; special ranks the file does not list are `<SPECIAL_{id}>`. Every special encodes atomically from
+/// template text; `is_control` ones are the flagged set the sampler may reserve.
+pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+    var sw = io_util.Stopwatch.init(io);
+    const parsed = std.json.parseFromSlice(TekkenFile, std.heap.page_allocator, content, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return badTekken("is not a Tekken file ({s})", .{@errorName(e)}),
+    };
+    defer parsed.deinit();
+    const f = parsed.value;
+    if (!std.mem.eql(u8, f.config.pattern, tekken.v15_pattern)) {
+        log.err("[load] tekken.json {s}: its pattern is not the Tekken v15 grammar, the only one this reader splits by\n", .{f.config.version});
+        return error.TekkenPatternUnsupported;
+    }
+    const n_special = f.config.default_num_special_tokens;
+    const listed = f.special_tokens orelse return badTekken("lists no special_tokens", .{});
+    if (listed.len > n_special) return badTekken("lists {d} special tokens for {d} special ids", .{ listed.len, n_special });
+    if (f.config.default_vocab_size < n_special) return badTekken("has default_vocab_size {d} below its {d} special ids", .{ f.config.default_vocab_size, n_special });
+    const n_regular = f.config.default_vocab_size - n_special;
+    if (n_regular < 256 or n_regular > f.vocab.len) return badTekken("keeps {d} regular tokens of the {d} it lists (at least the 256 bytes)", .{ n_regular, f.vocab.len });
+    const vocab = f.vocab[0..n_regular];
+
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+    var pool_bytes: usize = 0;
+    for (vocab, 0..) |row, i| {
+        if (row.rank != i) return badTekken("has rank {d} at vocab place {d}", .{ row.rank, i });
+        const raw = try tekkenTokenBytes(allocator, &scratch, row.token_bytes);
+        if (raw.len == 0) return badTekken("has an empty token at rank {d}", .{i});
+        if (i < 256 and (raw.len != 1 or raw[0] != i)) return badTekken("has rank {d} that is not byte {d}", .{ i, i });
+        for (raw) |b| pool_bytes += byte_to_utf8[b].len;
+    }
+    var filler_buf: [32]u8 = undefined;
+    for (0..n_special) |rank| {
+        if (rank < listed.len) {
+            const sp = listed[rank];
+            if (sp.rank != rank) return badTekken("has special rank {d} at place {d}", .{ sp.rank, rank });
+            if (sp.token_str.len == 0) return badTekken("has an empty special token at rank {d}", .{rank});
+            pool_bytes += sp.token_str.len;
+        } else pool_bytes += (std.fmt.bufPrint(&filler_buf, "<SPECIAL_{d}>", .{rank}) catch unreachable).len;
+    }
+
+    var tok = Tokenizer.initEmpty(allocator);
+    errdefer tok.deinit();
+    tok.borrowed_strings = true;
+    const pool: []u8 = try allocator.alloc(u8, pool_bytes);
+    tok.string_pool = pool;
+    var cursor: usize = 0;
+
+    try tok.vocab.ensureTotalCapacity(n_regular);
+    try tok.id_to_token.ensureTotalCapacity(f.config.default_vocab_size);
+    for (vocab, 0..) |row, rank| {
+        const raw = try tekkenTokenBytes(allocator, &scratch, row.token_bytes);
+        const start = cursor;
+        for (raw) |b| {
+            const u = byte_to_utf8[b];
+            @memcpy(pool[cursor..][0..u.len], u.buf[0..u.len]);
+            cursor += u.len;
+        }
+        const key = pool[start..cursor];
+        const id: u32 = @intCast(rank + n_special);
+        const gop = tok.vocab.getOrPutAssumeCapacity(key);
+        if (gop.found_existing) return badTekken("lists the bytes of rank {d} twice", .{rank});
+        gop.value_ptr.* = id;
+        tok.id_to_token.putAssumeCapacity(id, key);
+    }
+
+    const added = try allocator.alloc(FlaggedSpecial, n_special);
+    tok.added_tokens = added;
+    var flagged = std.ArrayList(FlaggedSpecial).empty;
+    defer flagged.deinit(allocator);
+    try tok.special_tokens.ensureTotalCapacity(n_special);
+    try tok.added_ids.ensureTotalCapacity(allocator, n_special);
+    for (added, 0..) |*slot, rank| {
+        const id: u32 = @intCast(rank);
+        const listed_here = rank < listed.len;
+        const text = copyPool(pool, &cursor, if (listed_here) listed[rank].token_str else std.fmt.bufPrint(&filler_buf, "<SPECIAL_{d}>", .{rank}) catch unreachable);
+        const control = !listed_here or listed[rank].is_control;
+        const gop = tok.special_tokens.getOrPutAssumeCapacity(text);
+        if (gop.found_existing) return badTekken("lists special token {s} twice", .{text});
+        gop.value_ptr.* = id;
+        tok.added_ids.putAssumeCapacity(id, {});
+        tok.id_to_token.putAssumeCapacity(id, text);
+        slot.* = .{ .id = id, .content = text };
+        if (control) try flagged.append(allocator, slot.*);
+    }
+    std.debug.assert(cursor == pool.len);
+    tok.flagged_specials = try flagged.toOwnedSlice(allocator);
+
+    tok.bos_id = tok.special_tokens.get("<s>");
+    tok.eos_id = tok.special_tokens.get("</s>");
+    for (tekken_media_names, &tok.media_placeholders) |name, *id| id.* = tok.special_tokens.get(name) orelse 0;
+    for (0..256) |b| try tok.unicode_to_byte.put(tok.byte_to_unicode[b], @intCast(b));
+    tok.uses_std_byte_map = true;
+    // tiktoken takes a piece the vocab holds whole as that token before any merge.
+    tok.ignore_merges = true;
+    tok.rank_bpe = true;
+    tok.tekken_split = true;
+    log.info("Tokenizer loaded: tekken.json {s}, {d} vocab, {d} special tokens in {d}ms\n", .{
+        f.config.version,
+        tok.vocab.count(),
+        tok.special_tokens.count(),
+        sw.read() / std.time.ns_per_ms,
+    });
+    try tok.indexSpecials();
+    return tok;
 }
 
 /// A key of `tokenizer.json` that the load cannot read: named in a `[load]` line, and the load fails.

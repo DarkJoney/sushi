@@ -15,6 +15,7 @@ test {
     _ = @import("tool_schema.zig");
     _ = @import("tool_calls_test.zig");
     _ = @import("tool_calls/json_repair.zig");
+    _ = @import("tool_calls/mistral_args.zig");
     _ = @import("think_tags_test.zig");
     _ = @import("tool_reading.zig");
     _ = @import("reply.zig");
@@ -47,6 +48,7 @@ test {
     _ = @import("text/tokenizer_test.zig");
     _ = @import("text/tokenizer_nfc.zig");
     _ = @import("text/tokenizer_deepseek.zig");
+    _ = @import("text/tokenizer_tekken.zig");
     _ = @import("text/pretok_json.zig");
     _ = @import("text/utf8_seq.zig");
     _ = @import("text/script_ban.zig");

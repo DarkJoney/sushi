@@ -257,6 +257,15 @@ Used in sushi (`src/glm5/glm5_kda_prework.zig`):
     adds vector decay and beta outputs, and preserves the compact tail's
     existing bit semantics. MLX-derived sigmoid expressions remain MIT licensed.
 
+Used in sushi (`src/nemochonk/nemochonk_gdp.zig`):
+
+  * The NemoChonk Gated DeltaProduct recurrence (`sushi_nemochonk_gdp_recur`
+    and its `_seq` capture variant) ports `_make_gdp_householder_kernel` from
+    `omlx/patches/nemochonk/nemochonk_model.py` at bd2ef468 (oMLX #6564): 32
+    lanes over the key dimension, a grid over value rows and heads, serial
+    tokens with per-token state snapshots. The in-kernel F32 L2 norm and F32
+    decay and beta gates follow the official Mistral reference instead.
+
 Used in sushi (`src/glm5/glm5_router.zig`):
 
   * The FP32 router GEMV/sigmoid and stable top-k selection adapt
@@ -322,6 +331,14 @@ Step-5's MTP-3 drafter (`src/step5/step5_mtp.zig`) and image-processor layout
 (`vllm/models/step5/nvidia/mtp.py` and
 `vllm/transformers_utils/processors/step3_vl.py`), implemented in Zig and Metal
 on Sushi Cooler. No vLLM source is vendored or linked.
+
+NemoChonk's DSA kernels (`src/nemochonk/nemochonk_dsa_kernels.zig`) port the
+official Mistral reference in vLLM at 16916ca8
+(`vllm/models/mistral/mistral_large5/nvidia/`): the 528-byte FP8 sparse-MQA
+cache row and its power-of-two scales (`sparse_mqa_fp8_cache.py`), the
+indexer's FP8 Q/K quantization and weighted-ReLU scoring (`indexer.py`), and
+the base-2 online-softmax sparse MQA and FP8-to-BF16 workspace gather
+(`sparse_mqa_triton.py`), rewritten as Metal kernels on Sushi Cooler.
 
 
 ================================================================================
@@ -646,6 +663,9 @@ Used in sushi:
   * The GatedDeltaNet fused recurrence kernel in `src/trunk.zig`
     (`gdnKernelSource`) is a port of `mlx_lm/models/gated_delta.py`'s
     `_make_gated_delta_kernel(has_mask=False, vectorized=False)`.
+  * The NemoChonk Householder recurrence in `src/nemochonk/nemochonk_gdp.zig`
+    follows `_make_gdp_householder_kernel` in
+    `mlx_lm/models/nemochonk/layers.py` at 2c56535e (mlx-lm #2203).
   * The global-sort MoE gather (`_gather_sort`: argsort the flattened
     (token, expert) pairs, gather rows, run with sorted indices, then inverse
     permute) is theirs, used by our multi-position MoE paths in
@@ -763,7 +783,8 @@ Copyright (c) 2016- Facebook, Inc (Adam Paszke)
 Licensed under the BSD 3-Clause License.
 
 The OCP FP8 E4M3fn float-to-byte rounding arithmetic in `src/step5/step5_index.zig`
-(`step5_f32_to_e4m3`, `hostF32ToE4m3`) is ported from MLX's
+(`step5_f32_to_e4m3`, `hostF32ToE4m3`) and `src/nemochonk/nemochonk_dsa_kernels.zig`
+(`nemochonk_e4m3`) is ported from MLX's
 `mlx/backend/metal/kernels/fp8.h` (MIT, Apple Inc.), which derives its rounding
 bit arithmetic from PyTorch's `c10/util/Float8_e4m3fn.h`.
 

@@ -4211,3 +4211,57 @@ test "C12 parity: Compiled TemplateProfile matches asks.* across dialects, empty
         }
     }
 }
+
+test "chat: a mistral template's probes read [THINK], [TOOL_CALLS]NAME[ARGS] and an empty generation prompt" {
+    const a = testing.allocator;
+    var cfg = ChatConfig{ .chat_template = @embedFile("fixtures/mistral_spelling_chat_template.jinja"), .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = a };
+    try cfg.compile();
+    defer cfg.dropCompiled();
+    try testing.expectEqual(@as(?tool_syntax.Dialect, .mistral_args), try callDialect(a, &cfg));
+    const opener = (try callOpener(a, &cfg)) orelse return error.NoOpener;
+    defer a.free(opener);
+    try testing.expectEqualStrings("[TOOL_CALLS]", opener);
+    try testing.expect(templateSupportsThinking(&cfg));
+    try testing.expectEqualStrings("[THINK]", templateThinkOpener(&cfg).?);
+    const sep = (try answerSeparator(a, &cfg)) orelse return error.NoSeparator;
+    defer a.free(sep);
+    try testing.expectEqualStrings("", sep);
+    // `[MODEL_SETTINGS]` carries the request's effort word as sent, high when none is.
+    const msgs = [_]Message{.{ .role = "user", .content = "u" }};
+    for ([_]?[]const u8{ "low", "max", null }) |effort| {
+        const rendered = try renderChatTemplate(a, &msgs, &cfg, null, null, true, effort, false);
+        defer a.free(rendered);
+        const want = try std.fmt.allocPrint(a, "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{s}\"}}[/MODEL_SETTINGS][INST]u[/INST]", .{effort orelse "high"});
+        defer a.free(want);
+        try testing.expect(std.mem.endsWith(u8, rendered, want));
+    }
+    for ([_]?[]const u8{ "get_time", null }) |name| {
+        var forced = (try forcedCallText(a, &cfg, name)) orelse return error.NoForcedCall;
+        defer forced.deinit(a);
+        try testing.expectEqualStrings("", forced.sep);
+        try testing.expectEqualStrings(if (name != null) "[TOOL_CALLS]get_time[ARGS]" else "[TOOL_CALLS]", forced.call);
+        try testing.expectEqual(@as(usize, 1), forced.name_tails.len);
+        try testing.expectEqualStrings("[ARGS]", forced.name_tails[0]);
+    }
+
+    // The never-sampled tokens: Tekken's control tokens the template prints only outside a turn, and those it never
+    // prints; what a reply writes (the end, the call opener and separator, the think pair) stays reachable.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const specials = [_][]const u8{ "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]" };
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, ar, &specials);
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var flagged = std.ArrayList(tokenizer_mod.FlaggedSpecial).empty;
+    for (specials) |s| if (!std.mem.eql(u8, s, "[THINK]") and !std.mem.eql(u8, s, "[/THINK]")) try flagged.append(ar, .{ .id = tok.special_tokens.get(s).?, .content = s });
+    tok.flagged_specials = flagged.items;
+    try tok.bindTemplate(cfg.printedFacts(), &.{tok.special_tokens.get("</s>").?}, &.{tok.special_tokens.get("[IMG]").?});
+    for ([_][]const u8{ "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]" }) |s| {
+        errdefer std.debug.print("sampled: {s}\n", .{s});
+        try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, tok.special_tokens.get(s).?) != null);
+    }
+    for ([_][]const u8{ "</s>", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]" }) |s| {
+        errdefer std.debug.print("masked: {s}\n", .{s});
+        try testing.expect(std.mem.indexOfScalar(u32, tok.reserved_ids, tok.special_tokens.get(s).?) == null);
+    }
+}

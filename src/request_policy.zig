@@ -50,6 +50,11 @@ pub fn samplingTopK(config: *const model_mod.ModelConfig, request: ?u32) u32 {
     return resolveSamplingDefault(u32, request, server_state.server_config.default_top_k, config.overrides.top_k, config.gen_top_k, 0);
 }
 
+/// A request's min-p: the body, else the family's documented default, else off.
+pub fn samplingMinP(config: *const model_mod.ModelConfig, request: ?f32) f32 {
+    return request orelse config.gen_min_p orelse 0;
+}
+
 /// What `tool_choice: "none"` does at decode: ends the turn at the call opener. `eos_ids` is the generation's stop
 /// set (`owned` when this call allocated it).
 pub const NoneEnd = struct {
@@ -130,7 +135,7 @@ pub fn cachedFormatChat(
 /// The in-stream thinking bound needs atomic think markers.
 fn thinkMarkersAtomic(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer) bool {
     if (lm.handle == null) return false;
-    return request_arm.atomicTokenId(allocator, tok, think_tags.BARE_THINK_CLOSER) != null;
+    return request_arm.thinkCloserId(allocator, tok) != null;
 }
 
 /// The budget of a request that omits `max_tokens`, never 0 and never pegged to the window:

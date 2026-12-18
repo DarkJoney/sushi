@@ -95,7 +95,10 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
   a tool result, thought on and off, with and without tools), a token printed only outside an assistant turn, or as the
   token a turn starts with, is never sampled and is text in assistant history: Qwen and MiMo `<|im_start|>`, Qwen
   `<tool_response>`, GLM `<|system|>`, `[gMASK]`, `<sop>`, DeepSeek `<｜User｜>`, `<｜Assistant｜>`. A token printed
-  inside a turn stays its token; one no render shows keeps the facts' answer. The load logs the masked ones. Origins follow bytes through every builtin (`template.zig`'s builtin sweep pins it); a transform with no
+  inside a turn stays its token; one no render shows keeps the facts' answer. A turn whose generation prompt adds
+  nothing (Mistral's prompt ends at `[/INST]`) has no opener: every token in it is printed inside the turn
+  (`TurnRenders.open`), so `[THINK]`, `[TOOL_CALLS]` and `[ARGS]` stay reachable and `[INST]`, `[/INST]`,
+  `[AVAILABLE_TOOLS]`, `[TOOL_RESULTS]`, `[SYSTEM_PROMPT]`, `[MODEL_SETTINGS]` and their closers are masked. The load logs the masked ones. Origins follow bytes through every builtin (`template.zig`'s builtin sweep pins it); a transform with no
   byte-for-byte map (`tojson`, `indent`, `reverse`, a container's repr) takes the strictest origin of its input.
 - **Token reuse across turns** (`segment_cache.zig`): a segment, the text between two specials the encoder
   recognised, encodes to the same ids wherever it sits, so each loaded model keeps the ids of the segments it encoded
@@ -119,8 +122,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
 - One-shot CLI prompts carry the same thinking fields through the chat request policy; no CLI render may hardcode thinking off.
 - **Dialects are named by format and asked of the compiled template, never of the model type**: `templateSettings`
   maps the client's effort word per template dialect (scale: `thinking_mode`, a 1-100 ladder; ladder: the literal
-  `'xhigh'`, xhigh|medium|low; word: `effective_reasoning_effort` with `[gMASK]<sop>`, the word as sent; any other gets
-  high/no_think). An arch brings only what a template cannot say: a template it pins when the checkpoint's cannot be
+  `'xhigh'`, xhigh|medium|low; word: `effective_reasoning_effort` with `[gMASK]<sop>`, the word as sent; settings:
+  `reasoning_effort` with `[MODEL_SETTINGS]` (Mistral), the word as sent, default high; any other gets high/no_think). An arch brings only what a template cannot say: a template it pins when the checkpoint's cannot be
   parsed by the engine (`pin` in its `<arch>_chat.zig`, chosen by `loadChatConfig` from the model type the load already parsed, config.json's one reader;
   DeepSeek-V4.1's, with its image atom), and a pre-tokenizer spelling (`pretokenizer`, read by the tokenizer). See
   [engine-arch-seam](engine-arch-seam.md).
@@ -287,10 +290,16 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
 - Nameless calls are discarded; XML function names reject empty placeholders and whitespace or tag fragments from prose.
 
 - **The served template's dialect is read first** (`chat.callDialect`: the template's own rendering of a call, `function_tag`
-  for Qwen and MiMo, `arg_key` for GLM, `dsml` for DeepSeek; none for a template that is no family, which reads the
-  families in the legacy order). The other families are read only when it finds no call, so a parameter VALUE carrying
-  another family's markup never decides the call. Every surface passes the dialect (`generation_stream` and
-  `responses_api`; `replayTurn` runs the same chokepoint).
+  for Qwen and MiMo, `arg_key` for GLM, `dsml` for DeepSeek, `mistral_args` for `[TOOL_CALLS]NAME[ARGS]`; none for a
+  template that is no family, which reads the families in the legacy order). The other families are read only when it
+  finds no call, so a parameter VALUE carrying another family's markup never decides the call. Every surface passes the
+  dialect (`generation_stream` and `responses_api`; `replayTurn` runs the same chokepoint).
+- **Mistral's call has no closer** (`tool_reading` family `.json_args`, `tool_calls/mistral_args.zig`): `[TOOL_CALLS]`
+  decodes as the marked `<tool_call>` opener, `[ARGS]` and `[CALL_ID]` stay text, and the call ends past the `}` that
+  balances its arguments; a `[TOOL_CALLS]` token outside its strings first makes it a call that lost its close, and a text
+  that stops inside it leaves it open. Both are declined and named, never shipped with a partial value.
+- **A token a Mistral value holds keeps the model's spelling**: a `[TOOL_CALLS]`, `[THINK]` or `[/THINK]` token inside
+  a JSON string ships as that text, never the marked tag the reply reads it as.
 - **A value ends where its family's grammar ends it, never at the first close tag**: the first `</parameter>`,
   `</arg_value>` or `</｜DSML｜ parameter>` that the next parameter or the call's close follows (`hermesParamEndsAt`,
   `argValueEndsAt`, `dsmlParamEndsAt`); a close that another close follows is the value's own bytes. A value that forges
@@ -429,7 +438,10 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
 - **A think tag is the model's own special token, never plain pieces that spell it** (`reply_tags.Reading`): where
   `<think>` and `</think>` are both added tokens of the tokenizer (Qwen, GLM, DeepSeek, MiMo; Hy4's `:opensource` pair
   aliases to them; `reply_tags.readingOf`), `decodeReply` writes each such token as `tag_lead` (U+FDD1) before its tag,
-  and `Tags.find`, the one scan, takes only that spelling. A quote spelled by plain pieces is text in a thought or an
+  and `Tags.find`, the one scan, takes only that spelling. Mistral's `[THINK]`/`[/THINK]` tokens are written as that
+  same `<think>` pair and `[TOOL_CALLS]` as the `<tool_call>` opener (`reply_tags.call_opener_tokens`); the request
+  side finds their ids by the pair (`request_arm.thinkOpenerId`/`thinkCloserId`), never by encoding `<think>`, and a
+  template printing `[THINK]` closes it with `[/THINK]` (`reply_tags.thinkCloserOf`). A quote spelled by plain pieces is text in a thought or an
   answer, in a code span or not, and a token in a code span is still a tag; the stream arms and the whole reply
   read the same text, so they cannot disagree. A U+FDD1 a plain piece spells decodes as U+FFFD (streaming uses
   `reply_tags.ReplyDecoder` to carry partial lead prefixes across plain byte tokens, so split `0xEF`/`0xB7`/`0x91`

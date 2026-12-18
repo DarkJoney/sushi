@@ -17,7 +17,7 @@ pub const TestProfile = enum { auto, @"32g", @"80g", @"200g", off };
 
 pub const SlotCaps = struct { gpu: u32 = 0, pso: u32 = 0 };
 
-pub const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };
+pub const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, nemochonk, exl3, enc };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
 /// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
@@ -38,6 +38,7 @@ pub const arch_bill_suffix = "_bill";
 /// Hy4-Flash's and Step-5's tiny GPU cells hold their bytes with f32 products off TF32.
 const hy4_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 const step5_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
+const nemochonk_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 
 /// A single named test prefix in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 pub const TestRef = struct { file: []const u8, name: []const u8 };
@@ -263,6 +264,20 @@ pub const test_domains = [_]TestDomain{
         },
     },
     .{
+        .name = "nemochonk",
+        .root = "src/tests_nemochonk.zig",
+        .scoped_arch = "nemochonk",
+        .cut = true,
+        .compile_gib = 8,
+        .run_gib = 3,
+        .needs_encoder = true,
+        .env = nemochonk_tf32_off,
+        .weight = 10,
+        .steps = &.{
+            .{ .name = "test-nemochonk", .rest = true, .run_gib = 3, .weight = 10 },
+        },
+    },
+    .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .run_gib = 4,
@@ -290,6 +305,7 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-dsv41-group-dspark", .domain = "cooler-requests", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark" },
     .{ .step = "cooler-late-hy4", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .domain = "cooler", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
+    .{ .step = "cooler-late-nemochonk", .domain = "cooler", .holds_cut = false, .env = nemochonk_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on NemoChonk" },
     .{ .step = "cooler-late-lend", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one" },
     .{ .step = "deepseek-late-new-row-count", .domain = "deepseek", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count" },
     .{ .step = "deepseek-late-group-dspark-plans", .domain = "deepseek", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks" },
@@ -1056,6 +1072,8 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "hy4flash"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"
+        else if (std.mem.eql(u8, d.name, "nemochonk"))
+            "nemochonk"
         else
             null;
         if (expected) |want| {

@@ -587,6 +587,25 @@ pub fn quantizedMatmul(
     return core.handle(try quantized.quantizedMatmul(px, tw, ps, pb, mode, group, width));
 }
 
+/// `quantizedMatmul` over gathered experts: `x [..., 1, K]`, `w [E, N, K']`, `rhs_indices` picking `w`'s expert per row.
+pub fn gatherQmm(x: Arr, w: Arr, scales: Arr, biases: Arr, lhs_indices: Arr, rhs_indices: Arr, mode: QuantMode, sorted_indices: bool) Error!Arr {
+    const tx = try core.take(x);
+    defer core.release(tx);
+    const tw = try core.take(w);
+    defer core.release(tw);
+    const ts = try core.take(scales);
+    defer core.release(ts);
+    const tb: ?*Tensor = if (biases.ctx != null) try core.take(biases) else null;
+    defer if (tb) |b| core.release(b);
+    const tl: ?*Tensor = if (lhs_indices.ctx != null) try core.take(lhs_indices) else null;
+    defer if (tl) |l| core.release(l);
+    const tr: ?*Tensor = if (rhs_indices.ctx != null) try core.take(rhs_indices) else null;
+    defer if (tr) |r| core.release(r);
+    const group: usize = if (mode == .affine) 64 else 32;
+    const width: usize = if (mode == .mxfp8) 8 else 4;
+    return core.handle(try quantized.gatherQmm(tx, tw, ts, tb, tl, tr, mode, group, width, sorted_indices));
+}
+
 // ── Native custom Metal kernel API (direct `src/tensor/kernel.zig`) ──────────────────────────────
 
 /// Registers a Cooler custom Metal kernel directly (`kernel.Def.create`) without `mlx_vector_string`.

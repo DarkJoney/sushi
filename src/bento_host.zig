@@ -13,6 +13,7 @@ pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
+pub const fp8_grid = @import("fp8_grid.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
@@ -36,6 +37,15 @@ pub const has_step5 = blk: {
 };
 pub const step5_config = registry.RegisteredDecl("step5", "config");
 pub const step5_census = registry.RegisteredDecl("step5", "census");
+pub const has_nemochonk = blk: {
+    for (registry.registered_names) |name| {
+        if (std.mem.eql(u8, name, "nemochonk")) break :blk true;
+    }
+    break :blk false;
+};
+pub const nemochonk_config = registry.RegisteredDecl("nemochonk", "config");
+pub const nemochonk_census = registry.RegisteredDecl("nemochonk", "census");
+pub const nemochonk_canon = registry.RegisteredDecl("nemochonk", "canon");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");

@@ -30,7 +30,10 @@ for _pair in \
   "STEP5_BF16_TINY:step5-bf16-tiny" \
   "STEP5_BF16_TINY_MTP:step5-bf16-tiny-mtp" \
   "STEP5_BF16_TINY_STQ:step5-bf16-tiny-stq" \
-  "STEP5_STQ_TINY:step5-stq-tiny"; do
+  "STEP5_STQ_TINY:step5-stq-tiny" \
+  "NEMOCHONK_BF16_TINY:nemochonk-bf16-tiny" \
+  "NEMOCHONK_NATIVE_TINY:nemochonk-native-tiny" \
+  "NEMOCHONK_STQ_TINY:nemochonk-stq-tiny"; do
   _var="${_pair%%:*}"
   _dir="$SUSHI_FIXTURES/${_pair#*:}"
   if [ -d "$_dir" ]; then

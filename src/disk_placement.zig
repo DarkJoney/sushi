@@ -889,13 +889,16 @@ pub fn modelFingerprintFor(allocator: std.mem.Allocator, io: std.Io, model_dir: 
     h.update(model_dir);
     const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
     defer allocator.free(cfg_path);
-    if (std.Io.Dir.cwd().statFile(io, cfg_path, .{}) catch null) |st| {
+    const has_config = if (std.Io.Dir.cwd().statFile(io, cfg_path, .{}) catch null) |st| blk: {
         h.update(std.mem.asBytes(&st.size));
         const mt: i128 = st.mtime.nanoseconds;
         h.update(std.mem.asBytes(&mt));
-    }
+        break :blk true;
+    } else false;
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
+    // A raw Mistral checkpoint carries its geometry in params.json instead.
+    if (!has_config) if (dir.statFile(io, "params.json", .{})) |_| fingerprintFile(&h, io, dir, "params.json") else |_| {};
     var referenced = indexShardSet(io, dir);
     defer if (referenced) |*r| freeShardSet(r);
     var names = std.ArrayList([]const u8).empty;
@@ -1060,6 +1063,22 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
 
     try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, ""));
     try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, "rel/path"));
+}
+
+test "modelFingerprint: a raw consolidated checkpoint without config.json rolls with its params.json" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try testTmpRoot(&tmp, io, &buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{\"dim\":1}" });
+    const fp1 = try modelFingerprint(testing.allocator, io, base);
+    defer testing.allocator.free(fp1);
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{\"dim\":22}" });
+    const fp2 = try modelFingerprint(testing.allocator, io, base);
+    defer testing.allocator.free(fp2);
+    try testing.expect(!std.mem.eql(u8, fp1, fp2));
 }
 
 test "modelFingerprint: rolls with --config-overrides" {

@@ -59,13 +59,15 @@ pub fn shipsHead(
     if (CheckpointCatalog.currentFor(model_dir)) |cat| return fromCatalog(cat);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
     defer dir.close(io);
-    if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20))) |raw| {
-        defer allocator.free(raw);
-        inline for (index_markers) |marker| {
-            if (std.mem.indexOf(u8, raw, marker) != null) return true;
-        }
-        return false;
-    } else |_| {}
+    for (catalog_mod.index_names) |name| {
+        if (dir.readFileAlloc(io, name, allocator, .limited(64 << 20))) |raw| {
+            defer allocator.free(raw);
+            inline for (index_markers) |marker| {
+                if (std.mem.indexOf(u8, raw, marker) != null) return true;
+            }
+            return false;
+        } else |_| {}
+    }
     var cat = CheckpointCatalog.open(allocator, io, model_dir) catch return false;
     defer cat.deinit();
     return fromCatalog(&cat);
@@ -131,7 +133,7 @@ pub fn CatalogLoader(comptime Spec: type) type {
             var unknown: usize = 0;
             var matched_shards: usize = 0;
             for (catalog.shards, 0..) |shard, si| {
-                if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+                if (!catalog.uses_index and ((!std.mem.startsWith(u8, shard.name, "model") and !std.mem.startsWith(u8, shard.name, "consolidated")) or !std.mem.endsWith(u8, shard.name, ".safetensors")))
                     continue;
                 matched_shards += 1;
                 for (catalog.shardTensors(@intCast(si))) |*entry| {
@@ -318,5 +320,33 @@ test "CatalogLoader: scanSplit sums buckets for streamed vs resident without dou
     try testing.expectEqual(@as(u64, 600), resident.split.trunk);
     try testing.expectEqual(@as(u64, 0), resident.split.vision);
     try testing.expectEqual(@as(u64, 0), resident.split.mtp);
+    try testing.expect(Loader.shipsHead(io, a, dir_path));
+}
+
+test "CatalogLoader: a Mistral consolidated checkpoint is scanned, and its index answers head presence" {
+    const Loader = CatalogLoader(FakeSpec);
+    const own: FakeOwn = .{ .mtp_layers = 2 };
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"trunk.a\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[0,16]},\"mtp.0.w\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[16,24]}}";
+    var raw: [8 + hdr.len + 24]u8 = @splat(0);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors", .data = &raw });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    {
+        var cat = try CheckpointCatalog.open(a, io, dir_path);
+        defer cat.deinit();
+        const split = try Loader.scanSplit(&cat, &own, false, false, true, false);
+        try testing.expectEqual(@as(u64, 16), split.split.trunk);
+        try testing.expectEqual(@as(u64, 8), split.split.mtp);
+    }
+    // The index alone decides: one naming no head tensor says no head, though the shard holds one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"trunk.a\":\"consolidated.safetensors\"}}" });
+    try testing.expect(!Loader.shipsHead(io, a, dir_path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = "{\"weight_map\":{\"trunk.a\":\"consolidated.safetensors\",\"mtp.0.w\":\"consolidated.safetensors\"}}" });
     try testing.expect(Loader.shipsHead(io, a, dir_path));
 }

@@ -464,6 +464,9 @@ pub const ModelConfig = struct {
     last_moe_layer_excl: ?u16 = null,
     /// Explicit routed MoE layer count when not derived as `moe_end -| first_k_dense_replace`; null derives it.
     moe_layer_count: ?u32 = null,
+    /// Routed layers as a bitmask over layer ids; all zero means the contiguous `[first_k_dense_replace,
+    /// last_moe_layer_excl)` range.
+    moe_layer_mask: [2]u64 = .{ 0, 0 },
 
     // Grouped ("noaux_tc") expert routing: split the biased scores into
     // moe_n_group equal groups, keep the moe_topk_group best by their top-2
@@ -501,6 +504,7 @@ pub const ModelConfig = struct {
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
     step5: ?arch_config.OwnConfig("step5") = null,
+    nemochonk: ?arch_config.OwnConfig("nemochonk") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,
@@ -653,6 +657,7 @@ pub const ModelConfig = struct {
     gen_temperature: ?f32 = null,
     gen_top_p: ?f32 = null,
     gen_top_k: ?u32 = null,
+    gen_min_p: ?f32 = null,
 
     // The checkpoint's OWN thinking default, from generation_config.json's
     // `default_chat_template_kwargs.enable_thinking`. null = the file or key

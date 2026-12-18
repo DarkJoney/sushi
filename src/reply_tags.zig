@@ -194,14 +194,28 @@ pub fn partialTagTailLen(s: []const u8, tags: []const []const u8) usize {
     return best;
 }
 
-/// The last think closer that ends at or before `end` in a template's render, in the plain spelling or Hy4's
-/// `</think:opensource>`: a render spells what the template writes, where generated text decodes to the plain tag.
+/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, Hy4's
+/// `</think:opensource>` or Mistral's `[/THINK]`: a render spells what the template writes, where generated text
+/// decodes to the plain tag.
 pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
+    const bracket = "[/THINK]";
+    const found: ?TagAt = if (std.mem.lastIndexOf(u8, text[0..end], bracket)) |at| .{ .pos = at, .len = bracket.len } else null;
     var before = end;
     while (std.mem.lastIndexOf(u8, text[0..before], "</think")) |at| {
+        if (found) |f| if (at < f.pos) break;
         if (callTagLenAt(text[at..], "</think")) |len| if (at + len <= end) return .{ .pos = at, .len = len };
         before = at;
     }
+    return found;
+}
+
+/// The think tag pairs a tokenizer may carry as added tokens: `<think>` (Qwen, GLM, DeepSeek, MiMo; Hy4 by alias) and
+/// Mistral's `[THINK]`. A reply's text marks either pair as the plain `<think>` pair behind `tag_lead`.
+const think_token_pairs = [_][2][]const u8{ .{ "<think>", "</think>" }, .{ "[THINK]", "[/THINK]" } };
+
+/// The closer of a think opener a template prints, or null for an opener no token pair names.
+pub fn thinkCloserOf(opener: []const u8) ?[]const u8 {
+    for (think_token_pairs) |p| if (std.mem.eql(u8, p[0], opener)) return p[1];
     return null;
 }
 
@@ -255,17 +269,23 @@ pub const Reading = enum {
     }
 };
 
-/// The added tokens that open a call where the opener is one token. DeepSeek's `｜DSML｜` follows a plain `<`, so its
-/// opener is not one token and is read as text (`Reading.dsml`).
-pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:opensource>", "<tool_call:opensource>" };
+/// The added tokens that open a call where the opener is one token, each with the spelling a reply's text marks it by:
+/// Mistral's `[TOOL_CALLS]` reads as the `<tool_call>` opener every reading takes. DeepSeek's `｜DSML｜` follows a
+/// plain `<`, so its opener is not one token and is read as text (`Reading.dsml`).
+pub const call_opener_tokens = [_][2][]const u8{
+    .{ "<tool_call>", "<tool_call>" },
+    .{ "<tool_calls:opensource>", "<tool_calls:opensource>" },
+    .{ "<tool_call:opensource>", "<tool_call:opensource>" },
+    .{ "[TOOL_CALLS]", "<tool_call>" },
+};
 const dsml_token = "｜DSML｜";
 
-/// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
-/// GLM, DeepSeek, MiMo; Hy4's `:opensource` pair aliases to them); then `.call_token` when a call opener is an added
-/// token, `.dsml` when the DSML marker is, else `.token`.
+/// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags of a pair are added
+/// tokens (Qwen, GLM, DeepSeek, MiMo; Hy4's `:opensource` pair aliases to them; Mistral's `[THINK]`); then
+/// `.call_token` when a call opener is an added token, `.dsml` when the DSML marker is, else `.token`.
 pub fn readingOf(tok: *const Tokenizer) Reading {
     if (thinkTokens(tok) == null) return .text;
-    for (call_opener_tokens) |t| if (addedToken(tok, t) != null) return .call_token;
+    for (call_opener_tokens) |t| if (addedToken(tok, t[0]) != null) return .call_token;
     return if (addedToken(tok, dsml_token) != null) .dsml else .token;
 }
 
@@ -275,17 +295,22 @@ fn addedToken(tok: *const Tokenizer, spelling: []const u8) ?u32 {
     return if (std.mem.eql(u8, tok.id_to_token.get(id) orelse return null, spelling)) id else null;
 }
 
-const ThinkTokens = struct { open: u32, close: u32 };
+pub const ThinkTokens = struct { open: u32, close: u32 };
 
-fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
-    return .{ .open = addedToken(tok, "<think>") orelse return null, .close = addedToken(tok, "</think>") orelse return null };
+/// The model's think token pair: the first of `think_token_pairs` whose tags are both added tokens.
+pub fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
+    for (think_token_pairs) |p| {
+        const open = addedToken(tok, p[0]) orelse continue;
+        return .{ .open = open, .close = addedToken(tok, p[1]) orelse continue };
+    }
+    return null;
 }
 
 /// The spelling a reply's text carries behind `tag_lead` for the token `id`, or null for a plain piece.
 fn markedSpelling(tok: *const Tokenizer, reading: Reading, think: ThinkTokens, id: u32) ?[]const u8 {
     if (id == think.open) return "<think>";
     if (id == think.close) return "</think>";
-    if (reading == .call_token) for (call_opener_tokens) |t| if (addedToken(tok, t) == id) return t;
+    if (reading == .call_token) for (call_opener_tokens) |t| if (addedToken(tok, t[0]) == id) return t[1];
     return null;
 }
 
@@ -675,6 +700,41 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     var plain = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&plain);
     try testing.expectEqual(Reading.token, readingOf(&plain));
+}
+
+test "decodeReply: mistral's [THINK] and [TOOL_CALLS] tokens read as the marked think and call tags, their plain spellings and [ARGS] as text" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.call_token, readingOf(&tok));
+    const think = thinkTokens(&tok).?;
+    const call = tok.special_tokens.get("[TOOL_CALLS]").?;
+    const args = tok.special_tokens.get("[ARGS]").?;
+    const spelled = [_]u32{ '[', 'T', 'H', 'I', 'N', 'K', ']' };
+    const ids = [_]u32{ think.open, 'p' } ++ spelled ++ [_]u32{ think.close, call, 'f', args, '{', '}' };
+    const text = try decodeReply(a, &tok, .call_token, &ids);
+    defer a.free(text);
+    try testing.expectEqualStrings(tag_lead ++ "<think>p[THINK]" ++ tag_lead ++ "</think>" ++ tag_lead ++ "<tool_call>f[ARGS]{}", text);
+    var dec: ReplyDecoder = .{ .reading = .call_token };
+    var streamed = std.ArrayList(u8).empty;
+    defer streamed.deinit(a);
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(a);
+    for (ids) |id| try streamed.appendSlice(a, try dec.decodeInto(a, &tok, id, &buf));
+    try testing.expectEqualStrings(text, streamed.items);
+    try testing.expectEqualStrings("[/THINK]", thinkCloserOf("[THINK]").?);
+}
+
+test "lastRenderedCloseBefore: mistral's [/THINK] and the plain closer, whichever ends last before the bound" {
+    const r = "[THINK]a[/THINK]b</think>c[/THINK][TOOL_CALLS]";
+    const at = std.mem.indexOf(u8, r, "[TOOL_CALLS]").?;
+    try testing.expectEqual(@as(usize, std.mem.lastIndexOf(u8, r, "[/THINK]").?), lastRenderedCloseBefore(r, at).?.pos);
+    const mid = std.mem.indexOf(u8, r, "c").?;
+    try testing.expectEqual(@as(usize, std.mem.indexOf(u8, r, "</think>").?), lastRenderedCloseBefore(r, mid).?.pos);
+    try testing.expectEqual(@as(usize, "[/THINK]".len), lastRenderedCloseBefore(r, "[THINK]a[/THINK]".len).?.len);
+    try testing.expect(lastRenderedCloseBefore(r, 4) == null);
 }
 
 test "ReplyDecoder.decodeAppend: carried lead bytes end where their own output ends, never inside the replacement character" {

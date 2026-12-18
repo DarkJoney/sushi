@@ -391,6 +391,31 @@ Written by `bento pack` ([encoder](encoder.md#step5)) and `bento vision`, and lo
 - **Kept BF16 / F32 & optional MTP-3**: `self_attn.{k,v}_proj`, all DSA indexer tensors (`sparse_indexer_{q,k,z}` BF16, `sparse_indexer_w` and `sparse_indexer_{q,k}_norm` F32), `self_attn.g_proj`, `moe.gate`, `moe.router_bias`, `ssmax_s`, off-grid trunk linears, and all norms stay as stored. When MTP-3 layers (`92..94`) are present, each layer is written into `model-mtp-LL.safetensors` (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` as STQ at `trunk_rate`, untied `shared_head.output` at K6, and `k/v/g_proj` + norms kept BF16/F32) and loaded when `--mtp` is enabled.
 - **Vision tower at affine 8**: `bento vision --pack <pack> --out <dir>` moves `vision_model.*` and `vit_large_projector.weight` into `model-vision.safetensors`, quantizing all 191 affine-eligible matrices (47×4 resblock linears, 2 3×3 downsamplers flattened `[out, C*9]`, and projector) at group `visionGroup(width)` (`128` on release, `0` matrices kept BF16; `conv1`, positional embedding, norms, biases, and LayerScale gammas stay BF16) and stamping `vision_quant` in `config.json`.
 
+<a id="nemochonk-pack"></a>
+### NemoChonk packs (`nemochonk`)
+
+Written by `bento pack` ([encoder](encoder.md#nemochonk)) from a raw Mistral consolidated checkpoint (`params.json`,
+`tekken.json`, `consolidated*.safetensors`). `config.json` is the checkpoint's `params.json` under its canonical names
+(`model_type: "nemochonk"`), plus `expert_layout: "w12"`, `mtp_expert_quant` (`mxfp4`, 4 bits, group 32) and
+`pack_revision`. Every tensor is the one the engine serves from the raw checkpoint, under its canonical name:
+- **Routed experts** (`model-layer-BB.safetensors`, canonical block `BB`, MoE blocks only): two projections, the
+  source `w1` as `gate_proj` and `w2` as `down_proj`; there is no `up_proj`. `--experts-mode native` keeps the
+  checkpoint's MXFP4 bytes: `model.layers.{B}.mlp.switch_mlp.{gate,down}_proj.weight` (U32 `[E, out, in/8]`, the U8
+  codes of each expert stacked in order) and `.scales` (U8 `[E, out, in/32]`). `--experts-mode stq` writes `pair_major`
+  PAIR1 (or SPEC1) banks `model.layers.{B}.mlp.switch_mlp.{gate,down}_proj.g0.{trellis_pm,suh,svh}` rounded from those
+  MXFP4 values, and stamps `expert_quant` (`tile_order: "pair_major"`, `hessian: "identity"`).
+- **Everything else of block `BB`** (`model-trunk-BB.safetensors`): GDP `linear_attn.qkv_proj.weight` and
+  `linear_attn.conv1d.weight` fused update-major, `A_log` / `dt_bias` f32, router and router bias f32, and the
+  wide-residual read/write/retain weights as f32 factors. A projection the checkpoint ships with an FP8 grid
+  (`.qscale_weight`: the DSA `q/k/v/o` projections, the indexer's `wq_b`, the dense FFN and the shared expert) is stored
+  MXFP8: `<w>.weight` U8 `[out, in]` FP8 e4m3 codes and `<w>.scales` U8 `[out, in/32]` UE8M0 block exponents, whose
+  product is exactly the checkpoint's value; no `.qscale_weight` is stored. The other projections (GDP, the indexer's
+  `wk` and `weights_proj`, the latent down/up projections) stay BF16.
+- **`model-globals.safetensors`**: embedding, final norm, `lm_head.weight` (BF16; logits are computed in f32) and `model.head_read_weight` (f32).
+- **`model-mtp.safetensors`**: the MTP head (`mtp.*`), its routed experts kept MXFP4 in both modes and its FP8-grid
+  projections (`mtp.linear` among them) MXFP8 as in the trunk.
+- **`model-vision.safetensors`**: the vision tower under its source names, BF16.
+
 ### Stored-affine trunk linears (`mimo_v2`)
 
 A MiMo pack may STORE `o_proj` (every layer's `model.layers.{L}.self_attn.o_proj`),

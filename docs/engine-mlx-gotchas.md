@@ -262,6 +262,16 @@ Found while holding the engine of our own to MLX's bytes ([engine-own-forward](e
   `tests/test_tokenizer_reference.sh` compares the three real tokenizer files to HF on CPU without loading weights.
   Its synthetic inputs are normalized first to isolate Split/BPE. `TOKENIZER_CASES_JSON` can add an
   already-normalized prompt pack.
+- **Tekken (`tekken.json`, no tokenizer.json)** loads after tokenizer.json and before the slow vocab.json+merges.txt
+  pair (`loadTokenizerAny`). Regular id = rank + `default_num_special_tokens`, cut to the first
+  `default_vocab_size - default_num_special_tokens` ranks as mistral_common does; a special's id is its rank and
+  every special encodes atomically from template text (mistral_common itself never reads one out of text, so request
+  text keeps them as text); `is_control` marks the flagged set, so `[THINK]`/`[/THINK]` stay legitimate output, and
+  `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` are always reserved. BPE merges by vocab rank (`rank_bpe`, tiktoken: a piece the
+  vocab holds whole is that token first) with no merge list. Only the v15 Split pattern is run
+  (`tokenizer_tekken.zig`, cased words need `tokenizer_letter_case.zig` from `scripts/gen-tokenizer-letter-case.py`);
+  any other pattern is `TekkenPatternUnsupported`. `tests/test_tokenizer_reference.sh` compares a local NemoChonk
+  `tekken.json` to mistral_common (`PYTHON=` an interpreter that has it).
 - **An NFC `normalizer` applies to request text only** (`Tokenizer.nfc_input`, `tokenizer_nfc.zig`; tables from
   `scripts/gen-tokenizer-nfc.py`, oracle `src/fixtures/nfc_cases.json`): user, system and tool messages and tool
   definitions are composed before they are encoded, as transformers does; assistant text keeps its bytes, so a reply

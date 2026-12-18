@@ -12,6 +12,7 @@ pub const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
 pub const qwen4_loop_fold = @import("qwen4_loop_fold.zig");
 pub const hy4 = @import("hy4.zig");
 pub const step5 = @import("step5.zig");
+pub const nemochonk = @import("nemochonk.zig");
 pub const encode = @import("encode.zig");
 pub const fisher = @import("fisher.zig");
 pub const pack = @import("pack.zig");
@@ -57,6 +58,7 @@ test {
     _ = qwen4_loop_fold;
     _ = hy4;
     if (comptime !@hasDecl(@import("mlx_host"), "has_step5") or @import("mlx_host").has_step5) _ = step5;
+    if (comptime @hasDecl(@import("mlx_host"), "nemochonk_canon") and @import("mlx_host").has_nemochonk) _ = nemochonk;
     _ = encode;
     _ = fisher;
     _ = hessians;

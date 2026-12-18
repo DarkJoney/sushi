@@ -23,6 +23,8 @@ pub const Dialect = enum {
     arg_key,
     /// `<｜DSML｜ invoke name="NAME"><｜DSML｜ parameter name="K">V</｜DSML｜ parameter>` (DeepSeek).
     dsml,
+    /// `[TOOL_CALLS]NAME[ARGS]{json}`, no closer: the call ends where its JSON object balances (Mistral).
+    mistral_args,
 };
 
 pub const ParsedToolCall = struct {
@@ -491,6 +493,8 @@ pub const ValueSpans = enum {
     invoke,
     /// Bare `<function=…>` (Hermes).
     function_tag,
+    /// Mistral's `NAME[ARGS]{json}`: the arguments are one JSON object and no closer ends the call.
+    json_args,
 };
 
 /// The end of a value that never ends: the text stops inside it.
@@ -708,6 +712,7 @@ pub const CloserCursor = struct {
             .function_tag => {
                 cur.mode = .hermes;
             },
+            .json_args => {},
         }
         return cur;
     }
@@ -794,6 +799,7 @@ pub fn closerValueEnd(reading: reply_tags.Reading, spans: ValueSpans, text: []co
         .dsml => dsmlValueEndAt(text, from, at),
         .invoke => invokeValueEndAt(text, from, at),
         .function_tag => hermesValueEndAt(reading, text, from, at),
+        .json_args => null,
     };
 }
 

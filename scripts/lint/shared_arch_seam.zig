@@ -63,6 +63,7 @@ const forbidden_string_substrings = [_][]const u8{
     "step5_vl",
     "glm5_next",
     "mimo_v2",
+    "nemochonk",
 };
 
 /// Word-bounded (punctuation / underscore / camelCase segmented) case-insensitive arch tag names.

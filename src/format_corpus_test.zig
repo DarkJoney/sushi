@@ -6059,3 +6059,133 @@ test "N391-08: split 4-backtick run does not create phantom inline code span on 
     try testing.expectEqualStrings("secret", out.reasoning);
     try testing.expectEqualStrings("a ````\nand `code`", out.content);
 }
+
+/// A Mistral reply as its tokens decode (`[THINK]`, `[/THINK]` and `[TOOL_CALLS]` as the marked tags, `[ARGS]` as text):
+/// the calls it ships, what it declines, and its thought and answer.
+const MistralCell = struct {
+    name: []const u8,
+    tokens: []const []const u8,
+    opened: bool = false,
+    calls: []const []const u8 = &.{},
+    /// The `content` string value of the first call's arguments.
+    value: ?[]const u8 = null,
+    declined: ?[]const u8 = null,
+    reasoning: []const u8 = "",
+    content: []const u8 = "",
+};
+
+const mistral_cells = [_]MistralCell{
+    .{ .name = "a call after the thought", .tokens = &.{ tk_open, "Need a file.", tk_close, tk_call, "read_file", "[ARGS]", "{\"path\": \"a.txt\"}" }, .calls = &.{"read_file"}, .reasoning = "Need a file." },
+    .{ .name = "parallel calls, one with a call id", .tokens = &.{ tk_open, "Two.", tk_close, "Reading both.", tk_call, "read_file", "[CALL_ID]", "a1B2c3D4e", "[ARGS]", "{\"path\": \"a.txt\"}", tk_call, "read_file", "[ARGS]", "{\"path\": \"b.txt\"}" }, .calls = &.{ "read_file", "read_file" }, .reasoning = "Two.", .content = "Reading both." },
+    .{ .name = "markers, braces and a call token a JSON string spells are its value", .tokens = &.{ tk_call, "write_file", "[ARGS]", "{\"path\": \"m.md\", \"content\": \"use [TOOL_CALLS]x[ARGS]{\\\"a\\\": 1}} and ", tk_call, " and ", tk_open, "\"}" }, .calls = &.{"write_file"}, .value = "use [TOOL_CALLS]x[ARGS]{\"a\": 1}} and [TOOL_CALLS] and [THINK]" },
+    .{ .name = "a call cut inside its JSON is declined and named", .tokens = &.{ tk_open, "t", tk_close, "Writing.", tk_call, "write_file", "[ARGS]", "{\"path\": \"a.md\", \"content\": \"half" }, .declined = "write_file", .reasoning = "t", .content = "Writing." },
+    .{ .name = "a call the next opens inside is declined, the next ships", .tokens = &.{ tk_call, "write_file", "[ARGS]", "{\"path\": 1, ", tk_call, "read_file", "[ARGS]", "{\"path\": \"b.txt\"}" }, .calls = &.{"read_file"}, .declined = "write_file" },
+    .{ .name = "a call opener ends the thought the model never closed", .tokens = &.{ tk_open, "plan", tk_call, "read_file", "[ARGS]", "{\"path\": \"a.txt\"}" }, .calls = &.{"read_file"}, .reasoning = "plan" },
+    .{ .name = "bracket text that is no token stays text", .tokens = &.{ tk_open, "t", tk_close, "See [THINKING], [1], [THINK] and [TOOL_CALLS]x[ARGS]{} as text." }, .reasoning = "t", .content = "See [THINKING], [1], [THINK] and [TOOL_CALLS]x[ARGS]{} as text." },
+    .{ .name = "a stray and a duplicate closer are dropped", .tokens = &.{ tk_open, "a", tk_close, "x", tk_close, "y" }, .reasoning = "a", .content = "xy" },
+    .{ .name = "a thought the prompt opened", .opened = true, .tokens = &.{ "plan", tk_close, "answer" }, .reasoning = "plan", .content = "answer" },
+    .{ .name = "an unterminated thought", .tokens = &.{ tk_open, "still thinking" }, .reasoning = "still thinking" },
+};
+
+const MistralGot = struct {
+    calls: [][]const u8,
+    value: ?[]const u8,
+    declined: ?[]const u8,
+    reasoning: []const u8,
+    content: []const u8,
+};
+
+/// The reply a cell's tokens give through `ReplyStream` (`stream`) or settled whole, read into owned fields of `arena`.
+fn mistralReply(arena: std.mem.Allocator, tokens: []const []const u8, opened: bool, stream: bool) !MistralGot {
+    const a = testing.allocator;
+    var text = std.ArrayList(u8).empty;
+    for (tokens) |t| try text.appendSlice(arena, t);
+    var reasoning = std.ArrayList(u8).empty;
+    var content = std.ArrayList(u8).empty;
+    var settled: reply_mod.Settled = undefined;
+    var rs = reply_stream.ReplyStream.init(.{ .reading = .call_token, .prompt_opened_think = opened, .enable_thinking = true, .has_tools = true, .tools_json = read_tools, .dialect = .mistral_args });
+    defer rs.deinit(a);
+    var gated: ?reply_stream.GatedSettlement = null;
+    defer if (gated) |*g| g.deinit(a);
+    if (stream) {
+        const add = struct {
+            fn f(ar: std.mem.Allocator, r: *std.ArrayList(u8), c: *std.ArrayList(u8), evs: []const reply_stream.Event) !void {
+                for (evs) |ev| switch (ev) {
+                    .reasoning_delta => |d| try r.appendSlice(ar, d),
+                    .content_delta => |d| try c.appendSlice(ar, d),
+                    .reasoning_close, .budget_exhausted, .tool_beat => {},
+                };
+            }
+        }.f;
+        for (tokens) |t| try add(arena, &reasoning, &content, try rs.pushChunk(a, null, t, false));
+        if (rs.armsWait()) try add(arena, &reasoning, &content, try rs.pushChunk(a, null, "", true));
+        try add(arena, &reasoning, &content, try rs.drainTail(a, null));
+        gated = try rs.settleGated(a, null, null, "stop", null);
+        try add(arena, &reasoning, &content, gated.?.events);
+        settled = gated.?.settled orelse return error.NotSettled;
+    } else {
+        const ask: reply_mod.Ask = .{ .reading = .call_token, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = read_tools, .allow_parallel = true, .dialect = .mistral_args, .opens_think = opened };
+        settled = try reply_mod.settle(a, .{ .text = text.items, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
+        const split = think_tags.splitThinkBlock(.call_token, settled.text, true, opened);
+        try reasoning.appendSlice(arena, split.reasoning_content orelse "");
+        try content.appendSlice(arena, if (settled.reply) |r| r.preamble else split.content);
+    }
+    defer if (!stream) settled.deinit(a);
+    const calls = if (settled.reply) |r| r.calls else &.{};
+    const names = try arena.alloc([]const u8, calls.len);
+    var value: ?[]const u8 = null;
+    for (calls, names, 0..) |c, *n, i| {
+        n.* = try arena.dupe(u8, c.name);
+        try testing.expect(std.mem.indexOf(u8, c.arguments, tk_lead) == null);
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, c.arguments, .{});
+        if (i == 0) if (args.object.get("content")) |v| {
+            value = v.string;
+        };
+    }
+    const r = try json_text.jsonEscape(arena, std.mem.trim(u8, reasoning.items, "\n "));
+    const ct = try json_text.jsonEscape(arena, std.mem.trim(u8, content.items, "\n "));
+    return .{ .calls = names, .value = value, .declined = if (settled.declined) |d| if (d.name) |n| try arena.dupe(u8, n) else null else null, .reasoning = r, .content = ct };
+}
+
+test "format corpus: mistral [TOOL_CALLS]NAME[ARGS] calls and [THINK] thoughts ship the same bytes streamed at any split and whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const whole_tokens = [_][]const u8{ tk_open, tk_close, tk_call, "[ARGS]", "[CALL_ID]" };
+    for (mistral_cells) |c| {
+        var raw = std.ArrayList(u8).empty;
+        for (c.tokens) |t| try raw.appendSlice(arena, t);
+        for ([_]usize{ 0, 1, 2, 5 }) |step| for ([_]bool{ false, true }) |stream| {
+            const tokens = if (step == 0) c.tokens else try tokensOf(arena, raw.items, &whole_tokens, step);
+            errdefer std.debug.print("\ncell: {s} step {d} stream {}\n", .{ c.name, step, stream });
+            const got = try mistralReply(arena, tokens, c.opened, stream);
+            try testing.expectEqual(c.calls.len, got.calls.len);
+            for (c.calls, got.calls) |want, name| try testing.expectEqualStrings(want, name);
+            if (c.value) |v| try testing.expectEqualStrings(v, got.value orelse return error.ValueDropped);
+            try testing.expectEqualStrings(c.declined orelse "", got.declined orelse "");
+            try testing.expectEqualStrings(try json_text.jsonEscape(arena, c.reasoning), got.reasoning);
+            try testing.expectEqualStrings(try json_text.jsonEscape(arena, c.content), got.content);
+        };
+    }
+}
+
+test "format corpus: a forced call on a mistral template commits its own markup and parses back to its name" {
+    const a = testing.allocator;
+    var cfg = chat.ChatConfig{ .chat_template = @embedFile("fixtures/mistral_spelling_chat_template.jinja"), .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = a };
+    try cfg.compile();
+    defer cfg.dropCompiled();
+    var forced = (try chat.forcedCallText(a, &cfg, "read_file")) orelse return error.NoForcedCall;
+    defer forced.deinit(a);
+    // The committed markup as the reply decodes it, then the model's own arguments.
+    const call = (try std.mem.replaceOwned(u8, a, forced.call, "[TOOL_CALLS]", tk_call));
+    defer a.free(call);
+    const text = try std.mem.concat(a, u8, &.{ tk_open, "plan", tk_close, forced.sep, call, "{\"path\": \"a.txt\"}" });
+    defer a.free(text);
+    const ask: reply_mod.Ask = .{ .reading = .call_token, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = read_tools, .allow_parallel = true, .dialect = try chat.callDialect(a, &cfg), .opens_think = false };
+    const s = try reply_mod.settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
+    defer s.deinit(a);
+    const calls = (s.reply orelse return error.ForcedCallNotParsed).calls;
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("read_file", calls[0].name);
+    try testing.expectEqualStrings("{\"path\": \"a.txt\"}", calls[0].arguments);
+}

@@ -228,7 +228,7 @@ pub fn build(b: *std.Build) void {
     const encoder_nomlx_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null, false).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
-    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
+    const test_model = b.option(tp.TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5, nemochonk: test-nemochonk) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
     const qwen_preprocess_fixture = b.option([]const u8, "qwen-preprocess-fixture", "CPU reference fixture for the gated Qwen preprocessing parity test");
     const test_log = b.option([]const u8, "test-log", "Append a line per test (UTC, step, PASS/SKIP/FAIL, ms, name) and each step's DONE totals to this absolute path");
     const fixture_cut = b.option(bool, "fixture-cut", "QWEN4_TEST_MODEL names a Qwen cut or pack: the test steps that load it declare 16 GiB; a test step that sees it without this fails") orelse false;
@@ -260,13 +260,13 @@ pub fn build(b: *std.Build) void {
     const count_guard = addCountGuard(b, target);
 
     // Keep GPU tests out of the host binary even when the runtime filter is broad.
-    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key" };
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.nemochonk pack: a native", "test.nemochonk pack: --resume", "test.nemochonk pack: off-grid" };
     const encoder_host_name = "test-host-encoder";
     runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
         b,
         "src/encoder",
-        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel" },
+        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "nemochonk", "pair_kernel" },
         b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
         u,
     ) else true;

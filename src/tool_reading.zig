@@ -50,6 +50,9 @@ const hermes_closers = [_][]const u8{ "</tool_call>", "</tool_calls>", "</tool>"
 /// Every dialect `parseToolCallsAs` reads.
 pub const families = [_]Family{
     .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .cut_reads = wrapperOpenerShape, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
+    // Mistral: `[TOOL_CALLS]` decodes as the `<tool_call>` opener (`reply_tags.call_opener_tokens`); no closer, the call
+    // ends where its `[ARGS]` JSON object balances (`mistralEnd`).
+    .{ .openers = &.{"<tool_call>"}, .closers = &.{}, .reads_as_call = mistralReadsAsCall, .values = .json_args, .token_opener = true },
     .{ .openers = &.{ "<tool>", "<tool ", "<tool\t", "<tool\n", "<tool_request" }, .closers = &hermes_closers, .reads_as_call = genericToolTagReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"} },
     .{
         .openers = &.{ "<｜DSML｜tool_calls", "<｜DSML｜ tool_calls", "<｜DSML｜calls", "<｜DSML｜ calls", "<｜DSML｜function_calls", "<｜DSML｜ function_calls" },
@@ -82,7 +85,8 @@ fn wrapperOpenerShape(text: []const u8, at: usize, scan: *Scan) bool {
     const open = "<tool_call";
     if (tail.len <= open.len) return scan.complete;
     return switch (tail[open.len]) {
-        '>', ' ', '\t', '\n', '\r', ':' => true,
+        '>' => !mistralReadsAsCall(text, at, scan),
+        ' ', '\t', '\n', '\r', ':' => true,
         's' => if (tail.len <= open.len + 1) scan.complete else switch (tail[open.len + 1]) {
             '>', ' ', '\t', '\n', '\r', ':' => true,
             else => false,
@@ -115,6 +119,89 @@ fn wrapperReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
     while (name < body.len and (std.ascii.isAlphanumeric(body[name]) or body[name] == '_' or body[name] == '-' or body[name] == '.')) name += 1;
     const after = std.mem.trimStart(u8, body[name..], " \t\r\n");
     return name > 0 and (after.len == 0 or std.mem.startsWith(u8, after, "<arg_") or std.mem.startsWith(u8, after, "</"));
+}
+
+const mistral_args_tag = "[ARGS]";
+const mistral_call_id_tag = "[CALL_ID]";
+
+/// `<tool_call>NAME[ARGS]` or `NAME[CALL_ID]` at `at`, or such a marker still arriving at the text's end: Mistral's call.
+/// A name the text stops after is read as the wrapper's call, which ends at the same place, so the family the reading
+/// takes never changes what is a call as the text grows.
+fn mistralReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
+    const open = "<tool_call>";
+    if (!std.mem.startsWith(u8, text[at..], open)) return false;
+    const name_at = at + open.len;
+    const rest = text[mistralNameEnd(text, name_at)..];
+    if (rest.len == 0 or rest.ptr == text[name_at..].ptr) return false;
+    for ([_][]const u8{ mistral_args_tag, mistral_call_id_tag }) |tag| {
+        if (std.mem.startsWith(u8, rest, tag) or std.mem.startsWith(u8, tag, rest)) return true;
+    }
+    return false;
+}
+
+fn mistralNameEnd(text: []const u8, from: usize) usize {
+    var i = from;
+    while (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_' or text[i] == '-' or text[i] == '.')) i += 1;
+    return i;
+}
+
+/// Where Mistral's arguments start in the call that opens at `at`: past `NAME[ARGS]` or `NAME[CALL_ID]ID[ARGS]`, or null
+/// when the text has not reached them.
+pub fn mistralArgsStart(text: []const u8, at: usize) ?usize {
+    var i = mistralNameEnd(text, at + "<tool_call>".len);
+    if (std.mem.startsWith(u8, text[i..], mistral_call_id_tag)) {
+        i += mistral_call_id_tag.len;
+        while (i < text.len and std.ascii.isAlphanumeric(text[i])) i += 1;
+    }
+    return if (std.mem.startsWith(u8, text[i..], mistral_args_tag)) i + mistral_args_tag.len else null;
+}
+
+/// Where the Mistral call that opens at `at` ends, by `max_end`: past the `}` that balances its arguments, or, lost, at
+/// a call opener outside its strings. Null while the text stops inside it.
+fn mistralEnd(text: []const u8, at: usize, max_end: usize, scan: *Scan) ?End {
+    const end = @min(max_end, text.len);
+    const args = mistralArgsStart(text, at) orelse return null;
+    const from = skipSpace(text, args);
+    // Arguments that are no JSON object balance nowhere: the call runs to the next call or the end.
+    const json = from < end and text[from] == '{';
+    var in_string = false;
+    var escape = false;
+    var depth: usize = 0;
+    var j = from;
+    defer charge(j -| at);
+    while (j < end) : (j += 1) {
+        const c = text[j];
+        if (in_string) {
+            if (escape) {
+                escape = false;
+            } else if (c == '\\') {
+                escape = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (nextMistralCallAt(text, j, scan)) return .{ .at = j, .lost = true };
+        if (!json) continue;
+        switch (c) {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if (depth == 0) return .{ .at = j + 1 };
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// Whether the reading's call opener starts at `j` (its lead included).
+fn nextMistralCallAt(text: []const u8, j: usize, scan: *Scan) bool {
+    const lead = reply_tags.leadLenAt(text, j);
+    if (lead == 0 and text[j] != '<') return false;
+    if (!std.mem.startsWith(u8, text[j + lead ..], "<tool_call>")) return false;
+    return (leadBefore(scan.reading, &families[1], text, j + lead) orelse return false) == lead;
 }
 
 /// `<tool name="x">{…`, `<tool>{"name":…` and `<tool_request>{…`: the tag's `>` opens a body that is a JSON object or Hermes' function tag.
@@ -341,6 +428,7 @@ fn callEnd(f: *const Family, text: []const u8, at: usize, model_ended: bool, sca
 /// First real closer of `f` (`f.closers` or `f.body_closers`) that ends at or before `max_end`.
 /// Uses `scan`'s forward-cached `Next` cursors bounded to `max_end` so scanning many quoted openers in one long span stays linear.
 fn callClosedBefore(f: *const Family, text: []const u8, at: usize, max_end: usize, model_ended: bool, scan: *Scan) ?End {
+    if (f.values == .json_args) return mistralEnd(text, at, max_end, scan);
     var best: ?End = null;
     for (f.closers) |c| best = earlierEnd(best, firstEndBefore(f, text, at, c, max_end, best, scan));
     if (model_ended and f.body_closers.len > 0 and bodyIsFunction(text, at)) {
@@ -817,6 +905,11 @@ pub fn maskedExcept(reading: reply_tags.Reading, allocator: std.mem.Allocator, t
 /// A call of DeepSeek's DSML dialect.
 pub fn isDsmlCall(_: []const u8, call: Call) bool {
     return call.family.values == .dsml;
+}
+
+/// A call of Mistral's `[TOOL_CALLS]NAME[ARGS]{…}` dialect.
+pub fn isMistralCall(_: []const u8, call: Call) bool {
+    return call.family.values == .json_args;
 }
 
 /// A call of GLM's `<tool_call>NAME<arg_key>…` dialect: a bare `<tool_call>` whose body is neither JSON nor a

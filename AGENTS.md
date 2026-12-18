@@ -3,7 +3,7 @@ The engine is your own code base and you will keep working on this, any defect y
 # Sushi — Agent & Project Guide
 
 A native Zig engine (`1.9.0` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
-DeepSeek-V4.1-Flash (`deepseek_v41`), Hy4-Flash (`hy_v4_flash`, from 1.8.0), and experimental Step-5 (`step5_vl`, unshipped — no published STQ pack yet); MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1 (never
+DeepSeek-V4.1-Flash (`deepseek_v41`), Hy4-Flash (`hy_v4_flash`, from 1.8.0), experimental Step-5 (`step5_vl`, unshipped — no published STQ pack yet), and experimental NemoChonk (`nemochonk`, Mistral 5 Nano, unshipped); MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1 (never
 release-gated). **Sushi Cooler** is the primary Metal engine: Hy4-Flash (`DFly2`, `kv8`, `32`/`16` NAX/SIMD rows or `streamedRowsCap`) and Step-5 (`MTP-3`, `kv8`/`kv6`/`kv4`, `32`/`16` NAX/SIMD rows or `streamedRowsCap`) are
 Cooler-only; Qwen (`rowCap 32/16`, MTP, `kv8`) and DeepSeek (`DSpark`, `32`/`16` resident or `streamedRowsCap` when `slots >= 2 * top_k`)
 default to Cooler. Legacy MLX opt-outs on Qwen/DeepSeek plus GLM (batch `4`, `kv8` MLA, FP32 KDA, DFlash2), MiMo (`4`, MTP, `kv8`),
@@ -13,7 +13,7 @@ and the encoder stay in `1.x` only; **MLX will be cut off in Sushi 2.0**. OpenAI
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,
   the shard-stamp check, `src/fixtures/`, `sushi kld`) and the oracle fixture dumpers (`tests/dump_*_fixtures.py`).
   Converter knowledge goes to `docs/private/`, never a committed file.
-- `src/` holds only the six registered architectures (five shipped plus experimental/unshipped Step-5) and their shared machinery. Any other `model_type` is refused by
+- `src/` holds only the seven registered architectures (five shipped plus experimental/unshipped Step-5 and NemoChonk) and their shared machinery. Any other `model_type` is refused by
   name (`ArchitectureUnsupported` → 503), as is an unsupported file format (`ModelFormatUnsupported` → 503).
 - Target: an architecture is `src/<arch>/` plus one `src/arch/registry.zig` line, the only place outside its folder
   that names it; shared code names formats, never archs. Adding or dropping one:
@@ -55,7 +55,7 @@ branch (isolated worktree) -> PR -> DeepReview or FastTrack -> fix -> squash-mer
 
 This file holds rules and the map. Knowledge, measurements and lessons live in `docs/<category>-<topic>.md`; read the
 doc for the area before changing it, and update it in the same landing. A doc about ONE served architecture takes
-that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, `step5-`); `engine-`, `server-` and the rest are shared.
+that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, `step5-`, `nemochonk-`); `engine-`, `server-` and the rest are shared.
 
 | doc | what it holds |
 |---|---|
@@ -87,6 +87,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/hy4-flash-arch.md](docs/hy4-flash-arch.md) | Hy4-Flash (served from 1.8.0): forward on Sushi Cooler, seams, bills, pack, parity, 1.8.0 parts |
 | [docs/hy4-parity.md](docs/hy4-parity.md) | Hy4-Flash against Qwen and DeepSeek: feature matrix, larger gaps, live checks |
 | [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (`step5_vl`, experimental/unshipped): Cooler forward, precision contract, DSA sparse attn, MTP-3, prefix cache, static bill, capture |
+| [docs/nemochonk-arch.md](docs/nemochonk-arch.md) | NemoChonk (`nemochonk`, Mistral 5 Nano, experimental/unshipped): wide residuals, GDP, DSA, latent MoE, precision contract, raw-release loading, serving |
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
 | [docs/encoder.md](docs/encoder.md) | `bento pack` / `vision` / `fold`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
 | [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer, Qwen BF16 reader |

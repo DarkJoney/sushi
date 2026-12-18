@@ -1,0 +1,14 @@
+{{- bos_token }}
+{%- if tools %}{{- '[AVAILABLE_TOOLS]' ~ (tools | tojson) ~ '[/AVAILABLE_TOOLS]' }}{%- endif %}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' ~ reasoning_effort ~ '"}[/MODEL_SETTINGS]' }}
+{%- for message in messages %}
+{%- if message['role'] == 'system' %}{{- '[SYSTEM_PROMPT]' ~ message['content'] ~ '[/SYSTEM_PROMPT]' }}
+{%- elif message['role'] == 'user' %}{{- '[INST]' ~ message['content'] ~ '[/INST]' }}
+{%- elif message['role'] == 'tool' %}{{- '[TOOL_RESULTS]' ~ message['content'] ~ '[/TOOL_RESULTS]' }}
+{%- elif message['role'] == 'assistant' %}
+{%- if message['reasoning_content'] %}{{- '[THINK]' ~ message['reasoning_content'] ~ '[/THINK]' }}{%- endif %}
+{%- if message['content'] %}{{- message['content'] }}{%- endif %}
+{%- if message['tool_calls'] %}{%- for tool in message['tool_calls'] %}{{- '[TOOL_CALLS]' ~ tool['function']['name'] ~ '[ARGS]' ~ (tool['function']['arguments'] | tojson) }}{%- endfor %}{%- endif %}
+{{- eos_token }}
+{%- endif %}
+{%- endfor %}

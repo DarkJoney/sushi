@@ -7,7 +7,7 @@
 //!   L1: `text/json_text.zig`, `tool_syntax.zig`, `stop_sequences.zig`
 //!   L2: `tool_reading.zig`, `chat_json_test.zig`
 //!   L3: `tool_calls/json_repair.zig`
-//!   L4: `tool_calls/xml_hermes.zig`
+//!   L4: `tool_calls/xml_hermes.zig`, `tool_calls/mistral_args.zig`
 //!   L5: `tool_calls/tag_dispatch.zig`
 //!   L6: `think_tags.zig`, `tool_calls.zig` (mutually independent; `think_tags.zig` also forbidden from `src/tool_calls/*`)
 //!   L7: `tool_schema.zig`
@@ -35,6 +35,7 @@ const layers = [_]Layer{
     .{ .path = "src/chat_json_test.zig", .rank = 2 },
     .{ .path = "src/tool_calls/json_repair.zig", .rank = 3 },
     .{ .path = "src/tool_calls/xml_hermes.zig", .rank = 4 },
+    .{ .path = "src/tool_calls/mistral_args.zig", .rank = 4 },
     .{ .path = "src/tool_calls/tag_dispatch.zig", .rank = 5 },
     .{ .path = "src/think_tags.zig", .rank = 6 },
     .{ .path = "src/tool_calls.zig", .rank = 6 },

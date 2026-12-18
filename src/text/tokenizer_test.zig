@@ -5,6 +5,7 @@ const arch_chat = @import("../arch/chat.zig");
 const template_engine = @import("../template/template.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const tokenizer_unicode = @import("tokenizer_unicode.zig");
+const tekken = @import("tokenizer_tekken.zig");
 const sut = @import("tokenizer.zig");
 const wordRulesFromPreTokenizer = sut.wordRulesFromPreTokenizer;
 const ruleLetter = sut.ruleLetter;
@@ -631,11 +632,12 @@ test "real tokenizer reference parity (CPU only, gated)" {
     defer parsed.deinit();
     for (parsed.value.array.items) |model| {
         const dir = model.object.get("model_dir").?.string;
-        var tok = try loadTokenizer(testing.io, a, dir);
+        var tok = try sut.loadTokenizerAny(testing.io, a, dir);
         defer tok.deinit();
+        const specials_as_text = model.object.get("specials_as_text") != null;
         for (model.object.get("cases").?.array.items) |tc| {
             const input = tc.object.get("text").?.string;
-            const actual = try tok.encode(a, input);
+            const actual = if (specials_as_text) try tok.encodeRequest(a, input) else try tok.encode(a, input);
             defer a.free(actual);
             const values = tc.object.get("ids").?.array.items;
             const expected = try a.alloc(u32, values.len);
@@ -2873,4 +2875,162 @@ test "integer-id BPE & lock-free piece memo: phantom symbols, maxInt rank, ignor
     var near_max_tok = try parseTokenizerContent(testing.io, a, near_max_json);
     defer near_max_tok.deinit();
     try testing.expect(!near_max_tok.hasCompiledIdBpe());
+}
+
+const tiny_extra = [_][]const u8{ "bc", "ab", "He", "ll", "llo", "Hello", " W", "or", "ld", " World", "23", "234", "56", "567", "xyz", "  ", "\n\n", "OS", "été", "zz", "qq" };
+const tiny_specials = [_]struct { []const u8, bool }{
+    .{ "<unk>", true },  .{ "<s>", true },         .{ "</s>", true },      .{ "[INST]", true },   .{ "[/INST]", true },
+    .{ "[IMG]", true },  .{ "[IMG_BREAK]", true }, .{ "[IMG_END]", true }, .{ "[THINK]", false }, .{ "[/THINK]", false },
+};
+const tiny_num_special = 16;
+
+/// A Tekken file of the 256 bytes then `extra`, all but the last `cut` kept, and `tiny_specials` of 16 special ids.
+fn tinyTekken(a: std.mem.Allocator, pattern: []const u8, extra: []const []const u8, cut: usize) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const Row = struct { rank: usize, token_bytes: []const u8, token_str: ?[]const u8 };
+    const Special = struct { rank: usize, token_str: []const u8, is_control: bool };
+    const enc = std.base64.standard.Encoder;
+    const rows = try ar.alloc(Row, 256 + extra.len);
+    for (rows, 0..) |*row, i| {
+        var one = [1]u8{@truncate(i)};
+        const raw: []const u8 = if (i < 256) &one else extra[i - 256];
+        const b64 = try ar.alloc(u8, enc.calcSize(raw.len));
+        _ = enc.encode(b64, raw);
+        row.* = .{ .rank = i, .token_bytes = b64, .token_str = if (i < 256) null else raw };
+    }
+    const specials = try ar.alloc(Special, tiny_specials.len);
+    for (specials, tiny_specials, 0..) |*s, t, i| s.* = .{ .rank = i, .token_str = t[0], .is_control = t[1] };
+    return std.json.Stringify.valueAlloc(a, .{
+        .config = .{
+            .pattern = pattern,
+            .num_vocab_tokens = tiny_num_special + rows.len,
+            .default_vocab_size = tiny_num_special + rows.len - cut,
+            .default_num_special_tokens = tiny_num_special,
+            .version = "v15",
+        },
+        .vocab = rows,
+        .special_tokens = specials,
+    }, .{});
+}
+
+fn tinyTokenizer(a: std.mem.Allocator) !Tokenizer {
+    const content = try tinyTekken(a, tekken.v15_pattern, &tiny_extra, 2);
+    defer a.free(content);
+    return sut.parseTekkenContent(testing.io, a, content);
+}
+
+// Expected ids are mistral_common 1.13.1 `Tekkenizer.from_file(<the same file>).encode(text, bos=False, eos=False)`.
+const tiny_cases = [_]struct { []const u8, []const u32 }{
+    .{ "abc", &.{ 113, 272 } },
+    .{ "abab", &.{ 273, 273 } },
+    .{ "Hello World", &.{ 277, 281 } },
+    .{ "HelloWorld iOS", &.{ 277, 103, 279, 280, 48, 121, 289 } },
+    .{ "1234567", &.{ 65, 283, 285 } },
+    .{ "xyz", &.{286} },
+    .{ "xyzw", &.{ 136, 137, 138, 135 } },
+    .{ "a  b\n\n  c", &.{ 113, 48, 48, 114, 288, 48, 48, 115 } },
+    .{ "zz qq", &.{ 138, 138, 48, 129, 129 } },
+    .{ "été", &.{290} },
+    .{ " Hello\tWorld  \n", &.{ 48, 277, 25, 103, 279, 280, 287, 26 } },
+    .{ "[INST]Hello[/INST]", &.{ 107, 89, 94, 99, 100, 109, 277, 107, 63, 89, 94, 99, 100, 109 } },
+};
+
+test "tekken: request text encodes as mistral_common's Tekkenizer and decodes back" {
+    const a = testing.allocator;
+    var tok = try tinyTokenizer(a);
+    defer tok.deinit();
+    for (tiny_cases) |tc| {
+        const ids = try tok.encodeRequest(a, tc[0]);
+        defer a.free(ids);
+        testing.expectEqualSlices(u32, tc[1], ids) catch |e| {
+            std.debug.print("input={s}\n", .{tc[0]});
+            return e;
+        };
+        const text = try tok.decode(a, ids);
+        defer a.free(text);
+        try testing.expectEqualStrings(tc[0], text);
+    }
+}
+
+test "tekken: a regular token is its rank past the specials, and the cut tail is not in the vocab" {
+    const a = testing.allocator;
+    var tok = try tinyTokenizer(a);
+    defer tok.deinit();
+    try testing.expectEqual(@as(?u32, 256 + 5 + tiny_num_special), tok.vocab.get("Hello"));
+    try testing.expectEqual(@as(?u32, 'A' + tiny_num_special), tok.vocab.get("A"));
+    try testing.expectEqual(@as(?u32, null), tok.vocab.get("zz"));
+    try testing.expectEqual(@as(usize, tiny_num_special + 256 + tiny_extra.len - 2), tok.definedVocabSize());
+    try testing.expectEqual(@as(?u32, 1), tok.bos_id);
+    try testing.expectEqual(@as(?u32, 2), tok.eos_id);
+}
+
+test "tekken: template text encodes specials atomically and decode keeps their text" {
+    const a = testing.allocator;
+    var tok = try tinyTokenizer(a);
+    defer tok.deinit();
+    const ids = try tok.encode(a, "<s>[INST]Hello[/INST][THINK]xyz[/THINK]Hello World</s><SPECIAL_12>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 277, 4, 8, 286, 9, 277, 281, 2, 12 }, ids);
+    const text = try tok.decode(a, ids);
+    defer a.free(text);
+    try testing.expectEqualStrings("<s>[INST]Hello[/INST][THINK]xyz[/THINK]Hello World</s><SPECIAL_12>", text);
+}
+
+test "tekken: is_control specials are the flagged set and the image placeholders are always reserved" {
+    const a = testing.allocator;
+    var tok = try tinyTokenizer(a);
+    defer tok.deinit();
+    try testing.expectEqual(@as(usize, tiny_num_special - 2), tok.flagged_specials.len);
+    for (tok.flagged_specials) |sp| try testing.expect(sp.id != 8 and sp.id != 9);
+    try tok.bindTemplate(null, &.{2}, &.{});
+    try testing.expectEqualSlices(u32, &.{ 5, 6, 7 }, tok.reserved_ids);
+}
+
+test "tekken: a file the reader cannot run is refused by name" {
+    const a = testing.allocator;
+    const other_pattern = try tinyTekken(a, "\\p{N}|\\s+", &tiny_extra, 2);
+    defer a.free(other_pattern);
+    try testing.expectError(error.TekkenPatternUnsupported, sut.parseTekkenContent(testing.io, a, other_pattern));
+    const twice = try tinyTekken(a, tekken.v15_pattern, &.{ "ab", "ab" }, 0);
+    defer a.free(twice);
+    try testing.expectError(error.InvalidTekkenJson, sut.parseTekkenContent(testing.io, a, twice));
+    const short = try tinyTekken(a, tekken.v15_pattern, &.{"ab"}, 0);
+    defer a.free(short);
+    const too_long = try std.mem.replaceOwned(u8, a, short, "\"default_vocab_size\":273", "\"default_vocab_size\":274");
+    defer a.free(too_long);
+    try testing.expectError(error.InvalidTekkenJson, sut.parseTekkenContent(testing.io, a, too_long));
+    const not_byte = try std.mem.replaceOwned(u8, a, short, "\"token_bytes\":\"AQ==\"", "\"token_bytes\":\"Ag==\"");
+    defer a.free(not_byte);
+    try testing.expectError(error.InvalidTekkenJson, sut.parseTekkenContent(testing.io, a, not_byte));
+    try testing.expectError(error.InvalidTekkenJson, sut.parseTekkenContent(testing.io, a, "{\"config\": {}}"));
+}
+
+fn parseTekkenAndFree(a: std.mem.Allocator, content: []const u8) !void {
+    var tok = try sut.parseTekkenContent(testing.io, a, content);
+    tok.deinit();
+}
+
+test "tekken: a load that runs out of memory at any allocation frees all it made" {
+    const content = try tinyTekken(testing.allocator, tekken.v15_pattern, &tiny_extra, 2);
+    defer testing.allocator.free(content);
+    try testing.checkAllAllocationFailures(testing.allocator, parseTekkenAndFree, .{content});
+}
+
+test "tekken: loadTokenizerAny reads tekken.json where there is no tokenizer.json" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const content = try tinyTekken(a, tekken.v15_pattern, &tiny_extra, 2);
+    defer a.free(content);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = content });
+    var tok = try sut.loadTokenizerAny(io, a, dir);
+    defer tok.deinit();
+    const ids = try tok.encodeRequest(a, "Hello World");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 277, 281 }, ids);
 }

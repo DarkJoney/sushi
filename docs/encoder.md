@@ -16,7 +16,8 @@ bento pack --model <source dir> --out <pack dir> [options]
 
 | flag | default | meaning |
 |---|---|---|
-| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); `qwen4_exp` (Qwen3.8-Flash-Next), `mimo_v2` (MiMo-V2.6-Flash), `glm5_next` (GLM-5.3-Flash), `deepseek_v41` (DeepSeek-V4.1), `hy_v4_flash` (Hy4-Flash), and `step5_vl` (Step-5) only (`source.Arch`), any other architecture or format is refused by name |
+| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); `qwen4_exp` (Qwen3.8-Flash-Next), `mimo_v2` (MiMo-V2.6-Flash), `glm5_next` (GLM-5.3-Flash), `deepseek_v41` (DeepSeek-V4.1), `hy_v4_flash` (Hy4-Flash), `step5_vl` (Step-5), and a raw `nemochonk` (Mistral 5 Nano) consolidated checkpoint only (`source.Arch`), any other architecture or format is refused by name |
+| `--experts-mode native\|stq` | native | NemoChonk only (refused by name elsewhere, `ExpertsModeNemochonkOnly`): `native` keeps the checkpoint's MXFP4 routed experts byte for byte and takes no rounding flag (`--experts-k`, `--expert-codebook*`, `--window`, `--identity-hessian`, `--batch`, `--pin-pass`, `--pair1-i8-aware` are refused, `NemochonkNativeExperts`); `stq` rounds them at `--experts-k` and needs `--identity-hessian`; see [NemoChonk](#nemochonk) |
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
@@ -33,7 +34,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--calib-tokens <n>` | 65536 | calibration tokens, at least 2048 |
 | `--capture <dir>` | none | DeepSeek-V4.1, Hy4-Flash and Step-5, required for DeepSeek and one of three for Hy4-Flash and Step-5 (with `--identity-hessian`, `--synthetic-codes`); another arch refuses it: the `calib/` directory of a layer-major calibration capture (`mlp-in-LL.{bf16,f32}`, `route-LL.u16`, `trunk-LL.safetensors`, `trunk-head.safetensors`, plus DeepSeek's `dspark-in-37..39.bf16`, `../windows.jsonl`); see [DeepSeek-V4.1](#deepseek-v41) and [Step-5](#step5) |
 | `--synthetic-codes` | off | Hy4-Flash and Step-5 only (refused by name elsewhere), a dev pack: random trellis codes and scales matched to each source tensor's RMS, no calibration or search; see [Hy4-Flash](#hy4-flash) and [Step-5](#step5) |
-| `--identity-hessian` | off | Hy4-Flash and Step-5 only (refused by name elsewhere): every bank rounded by LDLQ and the Metal trellis search against an identity Hessian, no capture; a correctness fixture |
+| `--identity-hessian` | off | Hy4-Flash, Step-5 and NemoChonk `--experts-mode stq` only (refused by name elsewhere): every bank rounded by LDLQ and the Metal trellis search against an identity Hessian, no capture; a correctness fixture |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | calibration as token ids (little-endian u32) cut into the windows a JSON `lengths` list gives, end to end; replaces `--calib` |
 | `--embed-bits 4\|8` | 4 | DeepSeek-V4.1 only. Affine embedding width with groups of 64 |
 | `--fisher-dir <dir>` | none | per-layer output Fishers (`fisher-LL.npz`): routed experts take [Fisher-weighted output scales](#fisher-and-target) |
@@ -551,6 +552,40 @@ tower takes seconds of CPU. Tests: `hy4 vision affine8` (`HY4_STQ_TINY`) and `st
 `--model` a `step5_vl` checkpoint writes a `pair_major`-only STQ pack ([pack-format](pack-format.md#step5-stq)): routed experts (`layers 3..90`, skipping dense `0..2`, `91`) are written as `trellis_pm` PAIR1 (or SPEC1) rate groups from 3D `bf16_split` source banks (`moe.{gate,up,down}_proj.weight`), with `moe.gate.weight` and `moe.router_bias` rows permuted to match group order. Large trunk linears (`self_attn.{q,o}_proj`, dense `mlp.{gate,up,down}_proj`, `share_expert.{gate,up,down}_proj`) are SPEC1 `spec1-w15` banks at the trunk rate (default K6; pass `--trunk stq --trunk-k 4|5|6` to override — `--trunk stq` is required whenever `--trunk-k` is passed), while `lm_head` and `model.embed_tokens` stay at K6 (`trunk_quant.k` stamps the ceiling `6`). Smaller projections (`self_attn.{k,v}_proj`, `g_proj`, `moe.gate`), all DSA `sparse_indexer_*` tensors, `ssmax_s`, off-grid trunk linears, and all norms stay BF16/F32 as stored. When MTP-3 layers (`92..94`) are present, each layer is written into its own `model-mtp-LL.safetensors` shard (`eh_proj`, `self_attn.{q,o}_proj`, and `mlp.{gate,up,down}_proj` at `trunk_rate`, untied `shared_head.output` at `head_rate` K6, and `k/v/g_proj` + norms kept BF16/F32; Step-5 refuses `--drafter-k` with `DrafterKUnsupported`).
 
 Code sources are selected with exactly one of `--capture <calib dir>` (reading `calib/{mlp-in-LL.{bf16,f32},route-LL.u16,trunk-LL.safetensors,trunk-head.safetensors}` from `sushi kld capture --layer-major`, verifying the capture manifest's source hashes, enforcing `MLX_ENABLE_TF32=0` for expert Hessian recomputation, and using Step-5's post-SiLU clamped SwiGLU `limit = 7` for routed `down_proj` Hessians), `--identity-hessian`, or `--synthetic-codes`. `--resume` validates every existing shard's `pack_revision`, `tile_order`, and file size against `data_offsets` up front, refuses an empty or missing `--out` (`ResumeNothingToResume`), and resumes from the remaining shards (with `F_FULLFSYNC` before publish); `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a layer subset for timing runs. Tests: `step5 convert` (`STEP5_BF16_TINY_STQ`) and `./tests/test_step5_pack_recipe.sh`.
+
+<a id="nemochonk"></a>
+### NemoChonk (`nemochonk`)
+
+`--model` a raw Mistral consolidated checkpoint (`params.json`, `tekken.json`, `consolidated*.safetensors`) writes a
+pack whose every tensor is the one the engine serves when it loads that checkpoint directly
+([pack-format](pack-format.md#nemochonk-pack)): GDP projections and convolutions fused, wide-residual weights as f32
+factors, every projection the checkpoint ships with an FP8 grid stored MXFP8 (its e4m3 codes and power-of-two block
+exponents, exactly the checkpoint's values), and the MXFP4 routed experts stacked per layer. The tensors are streamed
+one at a time, so the conversion needs little more memory than the largest tensor (the embedding or the head).
+- `--experts-mode native` (default): the routed experts keep the checkpoint's MXFP4 codes and scales byte for byte.
+  The pack is lossless: it serves exactly what the raw checkpoint serves.
+- `--experts-mode stq --capture <out>/calib [--experts-k K]`: the backbone's routed experts (gate = source `w1`,
+  down = source `w2`; there is no up projection) are rounded from their exact MXFP4 values to PAIR1 (or SPEC1) and
+  written pair-major, each against the Hessians of a calibration capture of this checkpoint
+  ([quality-kld](quality-kld.md#nemochonk-calib)): `w1` against the Gram of the latent rows (`down(shortcut)`, 768
+  wide at release) routed to the expert, `w2` against the Gram of `relu(16 tanh(w1 x / 16))^2` over the same rows,
+  computed on the CPU from the exact MXFP4 `w1`. An expert routed fewer than 64 rows keeps the identity for both banks
+  (the run reports how many banks did). The capture must be of the same `params.json` (`NemochonkCaptureOtherCheckpoint`)
+  and hold every MoE block's routes and rows at its manifest's token count (`CaptureFileMissing`,
+  `CaptureRowsMismatch`); `--capture` with native experts is refused (`NemochonkNativeExperts`). The pack revision
+  (`capture-…`) hashes the capture's files, so `--resume` never mixes captures.
+- `--experts-mode stq --identity-hessian [--experts-k K]` rounds the same banks against an identity Hessian instead
+  (a correctness fixture; exactly one of `--capture` and `--identity-hessian`, `NemochonkStqNeedsHessians`). A rate
+  plan is not read. Expert dimensions must be multiples of 128.
+- Both modes keep the dense weights at the checkpoint's precision, MXFP8 or BF16 (only `--trunk stored` is accepted,
+  `NemochonkTrunkStored`), the MTP head with its MXFP4 experts, and the vision tower in BF16. `tekken.json`, the
+  license and the README are copied.
+- `--resume` keeps every shard carrying this run's `pack_revision` (which hashes the mode, the rate and codec, the
+  encoder version, `params.json`, the source index and every tensor's name, dtype and shape, so a pack started by a
+  `bento` that wrote another layout is refused) and writes the rest; `config.json` is written last.
+  `SUSHI_ENCODER_NEMOCHONK_BLOCKS=<B,...>` writes only those blocks' routed experts, for a timing run.
+
+Tests: `nemochonk pack:` in `src/encoder/nemochonk.zig` (a synthetic raw checkpoint and capture built in the test).
 
 ## Generic tensor quantization (`bento quant`, `dequant`, `verify`) & adapter folding (`bento fold`)
 

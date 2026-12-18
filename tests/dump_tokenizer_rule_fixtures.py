@@ -5,7 +5,6 @@ No model weights or proprietary vocabulary: train tiny tokenizers on this corpus
 """
 import json
 from pathlib import Path
-from tokenizers import Tokenizer, Regex, models, pre_tokenizers, trainers, decoders
 TEXTS = ["ไม่เป็นไร ไว้คราวหน้าก็ได้", "เข้าใจค่ะ แต่ยังไม่สามารถยืนยันวันศุกร์ได้ค่ะ", "ก้ก ก้้ก ้ก", "عَلَى عَيْنِي وَرَأْسِي", "زار موسى عيسى ١٢٣", "cafe\u0301 naïve déjà vu", "हिन्दी नमस्ते", "שלום שָׁלוֹם", "中文 日本語 한국어", "Русский Ελληνικά", "a×b÷c ½Ⅳ²", "I'm HERE!\r\n  café 12345", "x\u00a0\u2003y\u2028\n", "\u0301\u0301x !\u0301!\u0301", "a\u0301\u0301b"]
 # Plain Llama-3-style Split (GLM-5.3-Flash): the gpt2 grammar with 3-digit groups, no case classes.
 CODE_TEXTS = ["fooBarBaz getHTTPResponse parseXMLFile // TODO: fixThis", "iPhone eBay McDonald's XMLHttpRequest", "//! doc\n//! more\n/// item", "12 123 1234567 x4\u00b2 \u00bd \u0663\u0664\u0665 \u2460", "def foo_bar(self):  # noqa\n    return 1.5e-10"]
@@ -17,6 +16,8 @@ PATTERNS = {
     'llama3_plain': PREFIX + "\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*" + TAIL,
 }
 if __name__ == '__main__':
+    # Imported here so the corpus above loads where `tokenizers` is absent (test_tokenizer_reference.sh's Tekken row).
+    from tokenizers import Tokenizer, Regex, models, pre_tokenizers, trainers, decoders
     result=[]
     for name,pattern in PATTERNS.items():
         texts = TEXTS + CODE_TEXTS if name == 'llama3_plain' else TEXTS

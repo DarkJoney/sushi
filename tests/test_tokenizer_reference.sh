@@ -6,10 +6,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODEL_ROOT="${SUSHI_MODELS_DIR:-$HOME/.sushi/models}"
 FIXTURE="$(mktemp -t sushi-tokenizer-parity)"
 trap 'rm -f "$FIXTURE"' EXIT
-python3 - "$ROOT" "$MODEL_ROOT" "$FIXTURE" <<'PY'
+"${PYTHON:-python3}" - "$ROOT" "$MODEL_ROOT" "$FIXTURE" <<'PY'
 import sys,json,os
 from pathlib import Path
-from tokenizers import Tokenizer
 root,model_root,fixture=map(Path,sys.argv[1:])
 sys.path.insert(0,str(root/'tests'))
 from dump_tokenizer_rule_fixtures import TEXTS, CODE_TEXTS
@@ -25,6 +24,7 @@ for name in ['GLM-5.3-Flash-Sushi-2.4bpw','Qwen3.8-Flash-Next-Sushi-4bpw','MiMo-
     path=model_root/name
     if not (path/'tokenizer.json').exists():
         print(f'SKIP: {name} not on this box'); continue
+    from tokenizers import Tokenizer
     tok=Tokenizer.from_file(str(path/'tokenizer.json'))
     # Isolate Split/BPE parity from the separate, pre-existing NFC-normalizer gap.
     # Original benchmark prompts are already NFC; decomposed synthetic cases are normalized.
@@ -32,8 +32,20 @@ for name in ['GLM-5.3-Flash-Sushi-2.4bpw','Qwen3.8-Flash-Next-Sushi-4bpw','MiMo-
     if os.environ.get('TOKENIZER_CASES_JSON'):
         assert normalized[base:] == texts[base:], 'Benchmark contains non-normalized prompts'
     rows.append({'model_dir':str(path.resolve()),'cases':[{'text':t,'ids':tok.encode(t,add_special_tokens=False).ids} for t in normalized]})
+# Tekken (`tekken.json`, no tokenizer.json): mistral_common's Tekkenizer is the reference. It never reads a special
+# token out of text, so the Zig side encodes these as request text (`specials_as_text`).
+for name in ['NemoChonk-Nano-95B-A7B-Preview']:
+    path=model_root/name
+    if not (path/'tekken.json').exists():
+        print(f'SKIP: {name} not on this box'); continue
+    try:
+        from mistral_common.tokens.tokenizers.tekken import Tekkenizer
+    except ImportError:
+        print(f'SKIP: {name}: mistral_common is not importable by {sys.executable} (set PYTHON)'); continue
+    tok=Tekkenizer.from_file(str(path/'tekken.json'))
+    rows.append({'model_dir':str(path.resolve()),'specials_as_text':True,'cases':[{'text':t,'ids':tok.encode(t,bos=False,eos=False)} for t in texts]})
 fixture.write_text(json.dumps(rows,ensure_ascii=False))
-print(f'Checking {len(texts)} texts per model against Hugging Face tokenizers')
+print(f'Checking {len(texts)} texts per model against each model\'s reference tokenizer')
 PY
 cd "$ROOT"
 SUSHI_TOKENIZER_PARITY_FIXTURE="$FIXTURE" "${ZIG:-$ROOT/.zig-toolchain/zig}" build test -Doptimize=ReleaseFast -Dtest-filter='real tokenizer reference parity'

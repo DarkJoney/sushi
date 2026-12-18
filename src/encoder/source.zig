@@ -2,6 +2,7 @@ const std = @import("std");
 const affine = @import("affine.zig");
 const format = @import("sushi_exl3").format;
 const st = @import("safetensors.zig");
+const fp8_grid = @import("mlx_host").fp8_grid;
 
 pub const Arch = enum {
     qwen4_exp,
@@ -10,20 +11,21 @@ pub const Arch = enum {
     deepseek_v41,
     hy_v4_flash,
     step5_vl,
+    nemochonk,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 8,
             .glm5_next => 6,
             .deepseek_v41 => 4,
-            .hy_v4_flash, .step5_vl => 6,
+            .hy_v4_flash, .step5_vl, .nemochonk => 6,
         };
     }
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
             .qwen4_exp, .mimo_v2 => 64,
-            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl => 128,
+            .glm5_next, .deepseek_v41, .hy_v4_flash, .step5_vl, .nemochonk => 128,
         };
     }
 };
@@ -93,7 +95,22 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
     if (std.mem.eql(u8, mt, "hy_v4_flash")) return .hy_v4_flash;
     if (std.mem.eql(u8, mt, "step5_vl") or std.mem.eql(u8, mt, "step5")) return .step5_vl;
+    if (std.mem.eql(u8, mt, "nemochonk")) return .nemochonk;
     return error.ArchitectureUnsupported;
+}
+
+/// A raw Mistral `params.json`: NemoChonk is the one carrying a hybrid pattern with GDP, DSA, MoE and wide residuals.
+pub fn identifyParamsJson(allocator: std.mem.Allocator, raw_json: []const u8) !Arch {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch return error.UnknownSourceFormat;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.UnknownSourceFormat;
+    const root = parsed.value.object;
+    for ([_][]const u8{ "hybrid_layer_pattern", "gdp", "dsa", "moe" }) |k| {
+        if (root.get(k) == null) return error.ArchitectureUnsupported;
+    }
+    const residual = root.get("residual") orelse return error.ArchitectureUnsupported;
+    if (residual != .object or residual.object.get("wide_residual") == null) return error.ArchitectureUnsupported;
+    return .nemochonk;
 }
 
 pub fn identifySourceDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Arch {
@@ -101,9 +118,14 @@ pub fn identifySourceDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.D
     while (try it.next(io)) |entry| {
         if (std.mem.endsWith(u8, entry.name, ".gguf")) return error.ModelFormatUnsupported;
     }
-    const cfg_bytes = dir.readFileAlloc(io, "config.json", allocator, .limited(16 * 1024 * 1024)) catch return error.UnknownSourceFormat;
-    defer allocator.free(cfg_bytes);
-    return identifyConfigJson(allocator, cfg_bytes);
+    const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
+    if (dir.readFileAlloc(io, "config.json", allocator, limit)) |cfg_bytes| {
+        defer allocator.free(cfg_bytes);
+        return identifyConfigJson(allocator, cfg_bytes);
+    } else |_| {}
+    const params = dir.readFileAlloc(io, "params.json", allocator, limit) catch return error.UnknownSourceFormat;
+    defer allocator.free(params);
+    return identifyParamsJson(allocator, params);
 }
 
 const Bf16U16x8 = @Vector(8, u16);
@@ -421,7 +443,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             }
             return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = true } };
         },
-        .deepseek_v41, .hy_v4_flash, .step5_vl => return .retain_source,
+        .deepseek_v41, .hy_v4_flash, .step5_vl, .nemochonk => return .retain_source,
         .mimo_v2 => {
             if (std.mem.eql(u8, key, "lm_head.weight") or
                 std.mem.eql(u8, key, "model.embed_tokens.weight") or
@@ -462,7 +484,12 @@ pub const SafetensorsSource = struct {
             shard_names.deinit(allocator);
         }
 
-        if (dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(32 * 1024 * 1024))) |idx_raw| {
+        // A Hugging Face index, else a Mistral consolidated one; unindexed, the one single-file name present.
+        const idx_name = for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |n| {
+            if (dir.statFile(io, n, .{})) |_| break n else |_| {}
+        } else null;
+        if (idx_name) |n| {
+            const idx_raw = try dir.readFileAlloc(io, n, allocator, .limited(32 * 1024 * 1024));
             defer allocator.free(idx_raw);
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, idx_raw, .{});
             defer parsed.deinit();
@@ -481,9 +508,12 @@ pub const SafetensorsSource = struct {
                     try seen.put(dup, {});
                 }
             }
-        } else |_| {
+        } else {
+            const single = for ([_][]const u8{ "model.safetensors", "consolidated.safetensors" }) |n| {
+                if (dir.statFile(io, n, .{})) |_| break n else |_| {}
+            } else "model.safetensors";
             try shard_names.ensureUnusedCapacity(allocator, 1);
-            shard_names.appendAssumeCapacity(try allocator.dupe(u8, "model.safetensors"));
+            shard_names.appendAssumeCapacity(try allocator.dupe(u8, single));
         }
 
         var tensors = std.StringHashMap(TensorLoc).init(allocator);
@@ -656,7 +686,62 @@ pub const SafetensorsSource = struct {
                 const skey = try std.fmt.bufPrint(&skey_buf, "{s}.{d}.ffn.experts.{d}.{s}.scale", .{ pfx, layer, expert, name });
                 try self.readMxfp4Public(allocator, wkey, "I8", skey, "F8_E8M0", out_dim, in_dim, dst_public);
             },
+            .nemochonk => try self.readNemochonkExpertPublic(allocator, layer, mtp, role, expert, in_dim, out_dim, dst_public),
         }
+    }
+
+    /// The raw key pair of a NemoChonk routed expert: `layers.<sublayer>` (`mtp_layers.<sublayer>` for `mtp`)
+    /// `.experts.<e>.w1` (stored as gate_proj) or `.w2` (down_proj); the two-projection bank has no up.
+    fn nemochonkExpertKeys(sublayer: u32, mtp: bool, role: ProjRole, expert: usize, wbuf: []u8, sbuf: []u8) ![2][]const u8 {
+        const w: u8 = switch (role) {
+            .gate => '1',
+            .down => '2',
+            .up => return error.MissingTensor,
+        };
+        const pfx = if (mtp) "mtp_layers" else "layers";
+        return .{
+            try std.fmt.bufPrint(wbuf, "{s}.{d}.experts.{d}.w{c}.weight", .{ pfx, sublayer, expert, w }),
+            try std.fmt.bufPrint(sbuf, "{s}.{d}.experts.{d}.w{c}.weight_scale", .{ pfx, sublayer, expert, w }),
+        };
+    }
+
+    /// A raw NemoChonk MXFP4 routed expert (U8 e2m1 pairs `[out, in / 2]` low nibble first, U8 e8m0 `[out, in / 32]`)
+    /// as the public `[in_dim, out_dim]` f32. `sublayer` is the raw `layers.<n>` index the block's FFN lives at.
+    pub fn readNemochonkExpertPublic(
+        self: *const SafetensorsSource,
+        allocator: std.mem.Allocator,
+        sublayer: u32,
+        mtp: bool,
+        role: ProjRole,
+        expert: usize,
+        in_dim: usize,
+        out_dim: usize,
+        dst_public: []f32,
+    ) !void {
+        if (dst_public.len != in_dim * out_dim) return error.ShapeMismatch;
+        var wbuf: [128]u8 = undefined;
+        var sbuf: [128]u8 = undefined;
+        const keys = try nemochonkExpertKeys(sublayer, mtp, role, expert, &wbuf, &sbuf);
+        try self.readMxfp4Public(allocator, keys[0], "U8", keys[1], "U8", out_dim, in_dim, dst_public);
+    }
+
+    /// `readNemochonkExpertPublic` straight to BF16 public `[in_dim, out_dim]` (bit-exact: e2m1 * e8m0 fits BF16).
+    pub fn readNemochonkExpertPublicBf16(
+        self: *const SafetensorsSource,
+        allocator: std.mem.Allocator,
+        sublayer: u32,
+        mtp: bool,
+        role: ProjRole,
+        expert: usize,
+        in_dim: usize,
+        out_dim: usize,
+        dst_bf16: []u16,
+    ) !void {
+        if (dst_bf16.len != in_dim * out_dim) return error.ShapeMismatch;
+        var wbuf: [128]u8 = undefined;
+        var sbuf: [128]u8 = undefined;
+        const keys = try nemochonkExpertKeys(sublayer, mtp, role, expert, &wbuf, &sbuf);
+        try self.readMxfp4PublicBf16(allocator, keys[0], "U8", keys[1], "U8", out_dim, in_dim, dst_bf16);
     }
 
     /// Direct MXFP4 -> BF16 public `[in_dim, out_dim]` for DeepSeek-V4.1 experts (skips f32 intermediate).
@@ -682,18 +767,153 @@ pub const SafetensorsSource = struct {
         const pfx = if (mtp) "mtp" else "layers";
         const wkey = try std.fmt.bufPrint(&key_buf, "{s}.{d}.ffn.experts.{d}.{s}.weight", .{ pfx, layer, expert, name });
         const skey = try std.fmt.bufPrint(&skey_buf, "{s}.{d}.ffn.experts.{d}.{s}.scale", .{ pfx, layer, expert, name });
-        const wloc = self.tensors.get(wkey) orelse return error.MissingTensor;
-        const sloc = self.tensors.get(skey) orelse return error.MissingTensor;
-        if (!std.mem.eql(u8, wloc.dtype, "I8") or !std.mem.eql(u8, sloc.dtype, "F8_E8M0")) return error.UnknownDtype;
-        if (wloc.shape.len != 2 or sloc.shape.len != 2) return error.BadShape;
-        if (wloc.shape[0] != out_dim or wloc.shape[1] != in_dim / 2 or sloc.shape[0] != out_dim or sloc.shape[1] != in_dim / 32) return error.BadShape;
-        const w_bytes = try allocator.alloc(u8, out_dim * (in_dim / 2));
-        defer allocator.free(w_bytes);
-        const s_bytes = try allocator.alloc(u8, out_dim * (in_dim / 32));
-        defer allocator.free(s_bytes);
-        try self.readRange(wloc, 0, w_bytes);
-        try self.readRange(sloc, 0, s_bytes);
-        try publicFromMxfp4Bf16(w_bytes, s_bytes, out_dim, in_dim, dst_bf16);
+        try self.readMxfp4PublicBf16(allocator, wkey, "I8", skey, "F8_E8M0", out_dim, in_dim, dst_bf16);
+    }
+
+    /// Block scales of an FP8 grid `[rows, cols]` over a `[out, in]` weight: F32 positive powers of two, or e8m0 codes.
+    const BlockScales = struct {
+        vals: []f32,
+        cols: usize,
+        /// Weight rows and columns per block.
+        br: usize,
+        bc: usize,
+
+        fn at(self: BlockScales, r: usize, c: usize) f32 {
+            return self.vals[(r / self.br) * self.cols + c / self.bc];
+        }
+    };
+
+    fn readBlockScales(self: *const SafetensorsSource, allocator: std.mem.Allocator, loc: TensorLoc, out_dim: usize, in_dim: usize) !BlockScales {
+        if (loc.shape.len != 2 or loc.shape[0] == 0 or loc.shape[1] == 0 or out_dim % loc.shape[0] != 0 or in_dim % loc.shape[1] != 0) return error.BadShape;
+        const n = loc.shape[0] * loc.shape[1];
+        const vals = try allocator.alloc(f32, n);
+        errdefer allocator.free(vals);
+        if (std.mem.eql(u8, loc.dtype, "F32")) {
+            try self.readRange(loc, 0, std.mem.sliceAsBytes(vals));
+            for (vals) |v| if (!fp8_grid.isBlockScale(v)) return error.BadWeightScale;
+        } else if (std.mem.eql(u8, loc.dtype, "U8") or std.mem.eql(u8, loc.dtype, "F8_E8M0")) {
+            const codes = try allocator.alloc(u8, n);
+            defer allocator.free(codes);
+            try self.readRange(loc, 0, codes);
+            for (vals, codes) |*v, c| {
+                if (c == 0 or c == 255) return error.BadWeightScale;
+                v.* = try e8m0Value(c);
+            }
+        } else return error.UnknownDtype;
+        return .{ .vals = vals, .cols = loc.shape[1], .br = out_dim / loc.shape[0], .bc = in_dim / loc.shape[1] };
+    }
+
+    /// A NemoChonk FP8 linear's codes `[out, in]`: `F8_E4M3`, or MLX MXFP8's U32 words `[out, in / 4]` (low byte first).
+    fn nemochonkFp8Codes(loc: TensorLoc, out_dim: usize, in_dim: usize) !bool {
+        if (loc.shape.len != 2 or loc.shape[0] != out_dim) return error.BadShape;
+        if (std.mem.eql(u8, loc.dtype, "F8_E4M3")) {
+            if (loc.shape[1] != in_dim) return error.BadShape;
+            return true;
+        }
+        if (std.mem.eql(u8, loc.dtype, "U32")) {
+            if (in_dim % 4 != 0 or loc.shape[1] != in_dim / 4) return error.BadShape;
+            return true;
+        }
+        if (std.mem.eql(u8, loc.dtype, "BF16")) {
+            if (loc.shape[1] != in_dim) return error.BadShape;
+            return false;
+        }
+        return error.UnknownDtype;
+    }
+
+    /// The scale sibling of FP8 codes: upstream `.qscale_weight`, a vLLM `.weight_scale`, or MLX `.scales`.
+    fn nemochonkCodeScale(self: *const SafetensorsSource, base: []const u8, key_buf: []u8) !TensorLoc {
+        for ([_][]const u8{ "qscale_weight", "weight_scale", "scales" }) |leaf| {
+            if (self.tensors.get(try std.fmt.bufPrint(key_buf, "{s}.{s}", .{ base, leaf }))) |loc| return loc;
+        }
+        return error.MissingTensor;
+    }
+
+    /// A NemoChonk dense linear `<base>.weight` `[out, in]` at its served values, as BF16 `[out, in]`: a BF16 weight
+    /// with a `<base>.qscale_weight` sibling snapped onto that FP8 grid (the release's MXFP8 projections), one without
+    /// as stored, and FP8 codes times their block scale.
+    pub fn readNemochonkLinearBf16(self: *const SafetensorsSource, allocator: std.mem.Allocator, base: []const u8, out_dim: usize, in_dim: usize, dst: []u16) !void {
+        if (dst.len != out_dim * in_dim) return error.ShapeMismatch;
+        var key_buf: [192]u8 = undefined;
+        const wloc = self.tensors.get(try std.fmt.bufPrint(&key_buf, "{s}.weight", .{base})) orelse return error.MissingTensor;
+        if (try nemochonkFp8Codes(wloc, out_dim, in_dim)) {
+            // MLX affine 8-bit words share MXFP8's shape; their `.biases` tell them apart.
+            if (self.tensors.contains(try std.fmt.bufPrint(&key_buf, "{s}.biases", .{base}))) return error.UnknownDtype;
+            const codes = try allocator.alloc(u8, out_dim * in_dim);
+            defer allocator.free(codes);
+            try self.readRange(wloc, 0, codes);
+            const sc = try self.readBlockScales(allocator, try self.nemochonkCodeScale(base, &key_buf), out_dim, in_dim);
+            defer allocator.free(sc.vals);
+            for (0..out_dim) |r| for (0..in_dim) |c| {
+                const v = (try fp8_grid.decode(codes[r * in_dim + c])) * sc.at(r, c);
+                if (!std.math.isFinite(v)) return error.NonFiniteSourceWeight;
+                dst[r * in_dim + c] = affine.bf16FromF32(v);
+            };
+            return;
+        }
+        try self.readRange(wloc, 0, std.mem.sliceAsBytes(dst));
+        const qloc = self.tensors.get(try std.fmt.bufPrint(&key_buf, "{s}.qscale_weight", .{base})) orelse {
+            if (!isBf16SliceFinite(dst)) return error.NonFiniteSourceWeight;
+            return;
+        };
+        const sc = try self.readBlockScales(allocator, qloc, out_dim, in_dim);
+        defer allocator.free(sc.vals);
+        for (0..out_dim) |r| {
+            var c: usize = 0;
+            while (c < in_dim) : (c += sc.bc) try fp8_grid.snapSpan(dst[r * in_dim + c ..][0..sc.bc], sc.at(r, c));
+        }
+    }
+
+    /// `readNemochonkLinearBf16`'s values as the public `[in, out]` f32.
+    pub fn readNemochonkLinearPublic(self: *const SafetensorsSource, allocator: std.mem.Allocator, base: []const u8, out_dim: usize, in_dim: usize, dst_public: []f32) !void {
+        if (dst_public.len != out_dim * in_dim) return error.ShapeMismatch;
+        const raw = try allocator.alloc(u16, out_dim * in_dim);
+        defer allocator.free(raw);
+        try self.readNemochonkLinearBf16(allocator, base, out_dim, in_dim, raw);
+        try publicFromBf16(raw, out_dim, in_dim, dst_public);
+    }
+
+    /// Refuses a checkpoint whose FP8 weight scales (`.qscale_weight` / `.weight_scale`) cover only part of a group
+    /// that is served at one precision: a layer's mixer q/k/v/o, its dense FFN, its shared expert, and across the
+    /// trunk (and apart across the MTP layer) the GDP gate/beta/decay and the latent down/up projections.
+    pub fn checkNemochonkScaleGroups(self: *const SafetensorsSource, allocator: std.mem.Allocator) !void {
+        const Count = struct { weights: u32 = 0, scaled: u32 = 0 };
+        const groups = [_]struct { leaves: []const []const u8, per_layer: bool }{
+            .{ .leaves = &.{ "attention.wq", "attention.wk", "attention.wv", "attention.wo" }, .per_layer = true },
+            .{ .leaves = &.{ "ffn.ffn.w1", "ffn.ffn.w2" }, .per_layer = true },
+            .{ .leaves = &.{ "shared_experts.w1", "shared_experts.w2" }, .per_layer = true },
+            .{ .leaves = &.{ "attention.wo_gate", "attention.w_beta", "attention.w_decay" }, .per_layer = false },
+            .{ .leaves = &.{ "routed_expert_down_proj", "routed_expert_up_proj" }, .per_layer = false },
+        };
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var counts: std.StringHashMapUnmanaged(Count) = .empty;
+        var it = self.tensors.keyIterator();
+        while (it.next()) |k| {
+            const name = k.*;
+            if (!std.mem.endsWith(u8, name, ".weight")) continue;
+            const pfx_len: usize = if (std.mem.startsWith(u8, name, "layers.")) "layers.".len else if (std.mem.startsWith(u8, name, "mtp_layers.")) "mtp_layers.".len else continue;
+            const dot = pfx_len + (std.mem.indexOfScalar(u8, name[pfx_len..], '.') orelse continue);
+            const stem = name[dot + 1 .. name.len - ".weight".len];
+            const g = find: for (groups, 0..) |grp, gi| {
+                for (grp.leaves) |leaf| if (std.mem.eql(u8, stem, leaf)) break :find gi;
+            } else continue;
+            const id = try std.fmt.allocPrint(a, "{s}|{d}", .{ if (groups[g].per_layer) name[0..dot] else name[0 .. pfx_len - 1], g });
+            const gop = try counts.getOrPut(a, id);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.weights += 1;
+            const base = name[0 .. name.len - ".weight".len];
+            var key_buf: [192]u8 = undefined;
+            for ([_][]const u8{ "qscale_weight", "weight_scale" }) |leaf| {
+                if (self.tensors.contains(try std.fmt.bufPrint(&key_buf, "{s}.{s}", .{ base, leaf }))) {
+                    gop.value_ptr.scaled += 1;
+                    break;
+                }
+            }
+        }
+        var cit = counts.iterator();
+        while (cit.next()) |e| if (e.value_ptr.scaled != 0 and e.value_ptr.scaled != e.value_ptr.weights) return error.PartialWeightScales;
     }
 
     /// A dense linear `<base>.weight` `[out, in]` as the public `[in, out]` f32: BF16, or F8_E4M3 codes with one
@@ -758,18 +978,49 @@ pub const SafetensorsSource = struct {
         in_dim: usize,
         dst_public: []f32,
     ) !void {
+        const b = try self.readMxfp4Bytes(allocator, weight_key, weight_dtype, scale_key, scale_dtype, out_dim, in_dim);
+        defer allocator.free(b.bytes);
+        try publicFromMxfp4(b.weight, b.scale, out_dim, in_dim, dst_public);
+    }
+
+    fn readMxfp4PublicBf16(
+        self: *const SafetensorsSource,
+        allocator: std.mem.Allocator,
+        weight_key: []const u8,
+        weight_dtype: []const u8,
+        scale_key: []const u8,
+        scale_dtype: []const u8,
+        out_dim: usize,
+        in_dim: usize,
+        dst_bf16: []u16,
+    ) !void {
+        const b = try self.readMxfp4Bytes(allocator, weight_key, weight_dtype, scale_key, scale_dtype, out_dim, in_dim);
+        defer allocator.free(b.bytes);
+        try publicFromMxfp4Bf16(b.weight, b.scale, out_dim, in_dim, dst_bf16);
+    }
+
+    /// The e2m1 bytes `[out, in / 2]` and e8m0 scales `[out, in / 32]` of one MXFP4 weight, in one allocation.
+    fn readMxfp4Bytes(
+        self: *const SafetensorsSource,
+        allocator: std.mem.Allocator,
+        weight_key: []const u8,
+        weight_dtype: []const u8,
+        scale_key: []const u8,
+        scale_dtype: []const u8,
+        out_dim: usize,
+        in_dim: usize,
+    ) !struct { bytes: []u8, weight: []u8, scale: []u8 } {
         const wloc = self.tensors.get(weight_key) orelse return error.MissingTensor;
         const sloc = self.tensors.get(scale_key) orelse return error.MissingTensor;
         if (!std.mem.eql(u8, wloc.dtype, weight_dtype) or !std.mem.eql(u8, sloc.dtype, scale_dtype)) return error.UnknownDtype;
         if (wloc.shape.len != 2 or sloc.shape.len != 2) return error.BadShape;
         if (wloc.shape[0] != out_dim or wloc.shape[1] != in_dim / 2 or sloc.shape[0] != out_dim or sloc.shape[1] != in_dim / 32) return error.BadShape;
-        const w_bytes = try allocator.alloc(u8, out_dim * (in_dim / 2));
-        defer allocator.free(w_bytes);
-        const s_bytes = try allocator.alloc(u8, out_dim * (in_dim / 32));
-        defer allocator.free(s_bytes);
-        try self.readRange(wloc, 0, w_bytes);
-        try self.readRange(sloc, 0, s_bytes);
-        try publicFromMxfp4(w_bytes, s_bytes, out_dim, in_dim, dst_public);
+        const w_len = out_dim * (in_dim / 2);
+        const bytes = try allocator.alloc(u8, w_len + out_dim * (in_dim / 32));
+        errdefer allocator.free(bytes);
+        try self.readRange(wloc, 0, bytes[0..w_len]);
+        try self.readRange(sloc, 0, bytes[w_len..]);
+        return .{ .bytes = bytes, .weight = bytes[0..w_len], .scale = bytes[w_len..] };
     }
 };
 
@@ -1315,5 +1566,232 @@ test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge 
             w[(rows - 1) * half_cols + (scale_cols - 1) * 16] = 0x07;
             try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(w, s, rows, cols, got_bf16));
         }
+    }
+}
+
+/// OCP MX E2M1 values by code.
+const e2m1_ocp = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+
+const TestTensor = struct { name: []const u8, dtype: []const u8, shape: []const usize, data: []const u8 };
+
+fn writeTestSafetensors(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, tensors: []const TestTensor) !void {
+    const a = std.testing.allocator;
+    var hdr = std.ArrayList(u8).empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    for (tensors, 0..) |tt, i| {
+        if (i != 0) try hdr.append(a, ',');
+        try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ tt.name, tt.dtype });
+        for (tt.shape, 0..) |d, di| try hdr.print(a, "{s}{d}", .{ if (di == 0) "" else ",", d });
+        try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, off + tt.data.len });
+        off += tt.data.len;
+    }
+    try hdr.append(a, '}');
+    while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+    var file = std.ArrayList(u8).empty;
+    defer file.deinit(a);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
+    try file.appendSlice(a, &len_buf);
+    try file.appendSlice(a, hdr.items);
+    for (tensors) |tt| try file.appendSlice(a, tt.data);
+    try dir.writeFile(io, .{ .sub_path = sub_path, .data = file.items });
+}
+
+test "nemochonk source: E2M1 codes, UE8M0 scales and both FP8 E4M3 decoders match the OCP definitions" {
+    const t = std.testing;
+    for (e2m1_ocp, 0..) |want, code| {
+        const got = e2m1Value(@intCast(code));
+        try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+    }
+    try t.expectEqual(@as(f32, 0), try e8m0Value(0));
+    for (1..255) |c| try t.expectEqual(std.math.pow(f32, 2, @as(f32, @floatFromInt(@as(i32, @intCast(c)) - 127))), try e8m0Value(@intCast(c)));
+    try t.expectError(error.NonFiniteSourceWeight, e8m0Value(255));
+    for (0..256) |c| {
+        const code: u8 = @intCast(c);
+        if ((code & 0x7F) == 0x7F) {
+            try t.expectError(error.NonFiniteSourceWeight, decodeFp8E4m3Byte(code));
+            try t.expectError(error.NonFiniteSourceWeight, fp8_grid.decode(code));
+            continue;
+        }
+        const a = try decodeFp8E4m3Byte(code);
+        const b = try fp8_grid.decode(code);
+        try t.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
+    }
+}
+
+test "nemochonk source: a raw consolidated checkpoint reads experts, snapped and stored dense weights and FP8 codes" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Experts: w1 `[32 out, 64 in]`, w2 `[64 out, 32 in]`; scales cycle through code 0 (zero), 1 (2^-126) and normals.
+    const latent = 64;
+    const hidden = 32;
+    var w1: [2][hidden * latent / 2]u8 = undefined;
+    var s1: [2][hidden * latent / 32]u8 = undefined;
+    var w2: [2][latent * hidden / 2]u8 = undefined;
+    var s2: [2][latent * hidden / 32]u8 = undefined;
+    for (0..2) |e| {
+        for (&w1[e], 0..) |*b, i| b.* = @truncate(i *% 29 +% e *% 101 +% 7);
+        for (&w2[e], 0..) |*b, i| b.* = @truncate(i *% 53 +% e *% 17 +% 3);
+        for (&s1[e], 0..) |*b, i| b.* = if (i == 0) 0 else if (i == 1) 1 else @intCast(110 + (i + e) % 30);
+        for (&s2[e], 0..) |*b, i| b.* = @intCast(118 + (i * 3 + e) % 20);
+    }
+    // Dense FFN rows snapped at block scales 2^-7 / 2^-9 (PyTorch's `quantize_weight_to_mxfp8` values in fp8_grid's
+    // test); a GDP projection without scales; FP8 codes upstream (F32 scales) and MLX MXFP8 (U32 words, e8m0).
+    const ffn = [_]u16{ 0x3C08, 0x3C18, 0x37C0, 0x8000, 0x407A, 0xC07A } ++ @as([26]u16, @splat(0x3D3E)) ++ @as([32]u16, @splat(0xBB89));
+    const ffn_want = [_]u16{ 0x3C00, 0x3C20, 0x3800, 0x8000, 0x4060, 0xC060 } ++ @as([26]u16, @splat(0x3D40)) ++ @as([32]u16, @splat(0xBB90));
+    const qscale = [_]f32{ 1.0 / 128.0, 1.0 / 512.0 };
+    var gdp: [4 * 32]u16 = undefined;
+    for (&gdp, 0..) |*v, i| v.* = @truncate(@as(u32, @bitCast(bfValue(i) * 1.37)) >> 16);
+    var codes: [2 * 64]u8 = undefined;
+    for (&codes, 0..) |*c, i| c.* = @intCast(if (i % 254 >= 0x7F) i % 254 + 1 else i % 254);
+    const code_scale = [_]f32{ 0.25, 8.0, 1.0 / 1024.0, 2.0 };
+    const mx_scale = [_]u8{ 120, 130, 127, 1 };
+
+    try writeTestSafetensors(io, tmp.dir, "consolidated-00001-of-00002.safetensors", &.{
+        .{ .name = "layers.3.experts.0.w1.weight", .dtype = "U8", .shape = &.{ hidden, latent / 2 }, .data = &w1[0] },
+        .{ .name = "layers.3.experts.0.w1.weight_scale", .dtype = "U8", .shape = &.{ hidden, latent / 32 }, .data = &s1[0] },
+        .{ .name = "layers.3.experts.1.w1.weight", .dtype = "U8", .shape = &.{ hidden, latent / 2 }, .data = &w1[1] },
+        .{ .name = "layers.3.experts.1.w1.weight_scale", .dtype = "U8", .shape = &.{ hidden, latent / 32 }, .data = &s1[1] },
+        .{ .name = "layers.3.experts.0.w2.weight", .dtype = "U8", .shape = &.{ latent, hidden / 2 }, .data = &w2[0] },
+        .{ .name = "layers.3.experts.0.w2.weight_scale", .dtype = "U8", .shape = &.{ latent, hidden / 32 }, .data = &s2[0] },
+        .{ .name = "layers.3.experts.1.w2.weight", .dtype = "U8", .shape = &.{ latent, hidden / 2 }, .data = &w2[1] },
+        .{ .name = "layers.3.experts.1.w2.weight_scale", .dtype = "U8", .shape = &.{ latent, hidden / 32 }, .data = &s2[1] },
+        .{ .name = "mtp_layers.0.experts.0.w1.weight", .dtype = "U8", .shape = &.{ hidden, latent / 2 }, .data = &w1[1] },
+        .{ .name = "mtp_layers.0.experts.0.w1.weight_scale", .dtype = "U8", .shape = &.{ hidden, latent / 32 }, .data = &s1[1] },
+    });
+    try writeTestSafetensors(io, tmp.dir, "consolidated-00002-of-00002.safetensors", &.{
+        .{ .name = "layers.1.ffn.ffn.w1.weight", .dtype = "BF16", .shape = &.{ 2, 32 }, .data = std.mem.sliceAsBytes(&ffn) },
+        .{ .name = "layers.1.ffn.ffn.w1.qscale_weight", .dtype = "F32", .shape = &.{ 2, 1 }, .data = std.mem.sliceAsBytes(&qscale) },
+        .{ .name = "layers.1.ffn.ffn.w2.weight", .dtype = "BF16", .shape = &.{ 2, 32 }, .data = std.mem.sliceAsBytes(&ffn) },
+        .{ .name = "layers.1.ffn.ffn.w2.qscale_weight", .dtype = "F32", .shape = &.{ 2, 1 }, .data = std.mem.sliceAsBytes(&qscale) },
+        .{ .name = "layers.0.attention.wk.weight", .dtype = "BF16", .shape = &.{ 4, 32 }, .data = std.mem.sliceAsBytes(&gdp) },
+        .{ .name = "layers.5.attention.wq.weight", .dtype = "F8_E4M3", .shape = &.{ 2, 64 }, .data = &codes },
+        .{ .name = "layers.5.attention.wq.qscale_weight", .dtype = "F32", .shape = &.{ 2, 2 }, .data = std.mem.sliceAsBytes(&code_scale) },
+        .{ .name = "model.layers.3.self_attn.q_proj.weight", .dtype = "U32", .shape = &.{ 2, 16 }, .data = &codes },
+        .{ .name = "model.layers.3.self_attn.q_proj.scales", .dtype = "U8", .shape = &.{ 2, 2 }, .data = &mx_scale },
+        .{ .name = "nan.weight", .dtype = "F8_E4M3", .shape = &.{ 1, 32 }, .data = &(@as([31]u8, @splat(0x38)) ++ [_]u8{0xFF}) },
+        .{ .name = "nan.qscale_weight", .dtype = "F32", .shape = &.{ 1, 1 }, .data = std.mem.sliceAsBytes(&[_]f32{1}) },
+        .{ .name = "odd.weight", .dtype = "BF16", .shape = &.{ 1, 32 }, .data = std.mem.sliceAsBytes(ffn[0..32]) },
+        .{ .name = "odd.qscale_weight", .dtype = "F32", .shape = &.{ 1, 1 }, .data = std.mem.sliceAsBytes(&[_]f32{0.75}) },
+    });
+    var index = std.ArrayList(u8).empty;
+    defer index.deinit(t.allocator);
+    try index.appendSlice(t.allocator, "{\"metadata\":{},\"weight_map\":{\"layers.3.experts.0.w1.weight\":\"consolidated-00001-of-00002.safetensors\",\"layers.1.ffn.ffn.w1.weight\":\"consolidated-00002-of-00002.safetensors\"}}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated.safetensors.index.json", .data = index.items });
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{},\"dsa\":{},\"moe\":{},\"residual\":{\"wide_residual\":{}}}" });
+
+    try t.expectEqual(Arch.nemochonk, try identifySourceDir(t.allocator, io, tmp.dir));
+    try t.expectEqual(Arch.nemochonk, try identifyConfigJson(t.allocator, "{\"model_type\":\"nemochonk\"}"));
+    try t.expectError(error.ArchitectureUnsupported, identifyParamsJson(t.allocator, "{\"hybrid_layer_pattern\":\"M\",\"gdp\":{},\"dsa\":{},\"moe\":{},\"residual\":{}}"));
+    try t.expectError(error.ArchitectureUnsupported, identifyParamsJson(t.allocator, "{\"dim\":4096}"));
+    var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+    defer src.deinit();
+    try t.expectEqual(@as(usize, 2), src.shards.len);
+    try src.checkNemochonkScaleGroups(t.allocator);
+
+    // Experts: low nibble is the even input column, high nibble the odd; scale 2^(code - 127), code 0 zero.
+    const Case = struct { role: ProjRole, mtp: bool, e: usize, in: usize, out: usize, w: []const u8, s: []const u8 };
+    for ([_]Case{
+        .{ .role = .gate, .mtp = false, .e = 0, .in = latent, .out = hidden, .w = &w1[0], .s = &s1[0] },
+        .{ .role = .gate, .mtp = false, .e = 1, .in = latent, .out = hidden, .w = &w1[1], .s = &s1[1] },
+        .{ .role = .down, .mtp = false, .e = 1, .in = hidden, .out = latent, .w = &w2[1], .s = &s2[1] },
+        .{ .role = .gate, .mtp = true, .e = 0, .in = latent, .out = hidden, .w = &w1[1], .s = &s1[1] },
+    }) |c| {
+        var got: [latent * hidden]f32 = undefined;
+        var got_bf: [latent * hidden]u16 = undefined;
+        const layer: u32 = if (c.mtp) 0 else 3;
+        try src.readNemochonkExpertPublic(t.allocator, layer, c.mtp, c.role, c.e, c.in, c.out, &got);
+        try src.readNemochonkExpertPublicBf16(t.allocator, layer, c.mtp, c.role, c.e, c.in, c.out, &got_bf);
+        var via_arch: [latent * hidden]f32 = undefined;
+        try src.readExpertPublic(t.allocator, .nemochonk, layer, c.mtp, c.role, c.e, c.in, c.out, &via_arch);
+        try t.expectEqualSlices(f32, &got, &via_arch);
+        for (0..c.out) |r| for (0..c.in) |col| {
+            const byte = c.w[r * (c.in / 2) + col / 2];
+            const nib = if (col % 2 == 0) byte & 0x0F else byte >> 4;
+            const code = c.s[r * (c.in / 32) + col / 32];
+            const sc: f32 = if (code == 0) 0 else std.math.pow(f32, 2, @as(f32, @floatFromInt(@as(i32, code) - 127)));
+            const want = e2m1_ocp[nib] * sc;
+            try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got[col * c.out + r])));
+            try t.expectEqual(@as(u16, @truncate(@as(u32, @bitCast(want)) >> 16)), got_bf[col * c.out + r]);
+        };
+    }
+    var scratch: [latent * hidden]f32 = undefined;
+    try t.expectError(error.MissingTensor, src.readNemochonkExpertPublic(t.allocator, 3, false, .up, 0, latent, hidden, &scratch));
+    try t.expectError(error.MissingTensor, src.readNemochonkExpertPublic(t.allocator, 3, false, .gate, 2, latent, hidden, &scratch));
+    try t.expectError(error.BadShape, src.readNemochonkExpertPublic(t.allocator, 3, false, .gate, 0, hidden, latent, &scratch));
+
+    // Dense: the qscaled FFN snaps, the GDP weight passes through, public is the transpose of the same values.
+    var dense: [2 * 32]u16 = undefined;
+    try src.readNemochonkLinearBf16(t.allocator, "layers.1.ffn.ffn.w1", 2, 32, &dense);
+    try t.expectEqualSlices(u16, &ffn_want, &dense);
+    var dense_pub: [2 * 32]f32 = undefined;
+    try src.readNemochonkLinearPublic(t.allocator, "layers.1.ffn.ffn.w1", 2, 32, &dense_pub);
+    for (0..2) |r| for (0..32) |col| try t.expectEqual(@as(u32, ffn_want[r * 32 + col]) << 16, @as(u32, @bitCast(dense_pub[col * 2 + r])));
+    var gdp_got: [4 * 32]u16 = undefined;
+    try src.readNemochonkLinearBf16(t.allocator, "layers.0.attention.wk", 4, 32, &gdp_got);
+    try t.expectEqualSlices(u16, &gdp, &gdp_got);
+
+    // FP8 codes times their block scale, upstream and MLX MXFP8 alike.
+    for ([_]struct { base: []const u8, scales: [4]f32 }{
+        .{ .base = "layers.5.attention.wq", .scales = code_scale },
+        .{ .base = "model.layers.3.self_attn.q_proj", .scales = .{ 1.0 / 128.0, 8.0, 1.0, std.math.pow(f32, 2, -126) } },
+    }) |c| {
+        var got: [2 * 64]f32 = undefined;
+        try src.readNemochonkLinearPublic(t.allocator, c.base, 2, 64, &got);
+        for (0..2) |r| for (0..64) |col| {
+            const want = (try fp8_grid.decode(codes[r * 64 + col])) * c.scales[r * 2 + col / 32];
+            try t.expectEqual(affine.bf16FromF32(want), @as(u16, @truncate(@as(u32, @bitCast(got[col * 2 + r])) >> 16)));
+        };
+    }
+    var one: [32]u16 = undefined;
+    try t.expectError(error.NonFiniteSourceWeight, src.readNemochonkLinearBf16(t.allocator, "nan", 1, 32, &one));
+    try t.expectError(error.BadWeightScale, src.readNemochonkLinearBf16(t.allocator, "odd", 1, 32, &one));
+    try t.expectError(error.MissingTensor, src.readNemochonkLinearBf16(t.allocator, "layers.9.attention.wq", 1, 32, &one));
+}
+
+test "nemochonk source: a single consolidated file opens, and partial FP8 scales within a served group are refused" {
+    const t = std.testing;
+    const io = t.io;
+    const w: [32]u16 = @splat(0x3F80);
+    const s = [_]f32{1};
+    const Probe = struct { scaled: []const []const u8, unscaled: []const []const u8, ok: bool };
+    for ([_]Probe{
+        // DSA q/k/v/o of one layer: all scaled, or refused.
+        .{ .scaled = &.{ "layers.5.attention.wq", "layers.5.attention.wk", "layers.5.attention.wv", "layers.5.attention.wo" }, .unscaled = &.{ "layers.0.attention.wq", "layers.5.attention.indexer.wk" }, .ok = true },
+        .{ .scaled = &.{ "layers.5.attention.wq", "layers.5.attention.wk" }, .unscaled = &.{"layers.5.attention.wv"}, .ok = false },
+        // Latent projections across the trunk; the MTP layer is a group of its own.
+        .{ .scaled = &.{"mtp_layers.0.routed_expert_down_proj"}, .unscaled = &.{ "layers.5.routed_expert_down_proj", "layers.7.routed_expert_up_proj" }, .ok = true },
+        .{ .scaled = &.{"layers.5.routed_expert_down_proj"}, .unscaled = &.{"layers.7.routed_expert_down_proj"}, .ok = false },
+        .{ .scaled = &.{"layers.1.ffn.ffn.w1"}, .unscaled = &.{"layers.1.ffn.ffn.w2"}, .ok = false },
+    }) |p| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var list = std.ArrayList(TestTensor).empty;
+        defer list.deinit(t.allocator);
+        var names = std.ArrayList([]u8).empty;
+        defer {
+            for (names.items) |n| t.allocator.free(n);
+            names.deinit(t.allocator);
+        }
+        for (p.scaled) |b| {
+            try names.append(t.allocator, try std.fmt.allocPrint(t.allocator, "{s}.weight", .{b}));
+            try list.append(t.allocator, .{ .name = names.getLast(), .dtype = "BF16", .shape = &.{ 1, 32 }, .data = std.mem.sliceAsBytes(&w) });
+            try names.append(t.allocator, try std.fmt.allocPrint(t.allocator, "{s}.qscale_weight", .{b}));
+            try list.append(t.allocator, .{ .name = names.getLast(), .dtype = "F32", .shape = &.{ 1, 1 }, .data = std.mem.sliceAsBytes(&s) });
+        }
+        for (p.unscaled) |b| {
+            try names.append(t.allocator, try std.fmt.allocPrint(t.allocator, "{s}.weight", .{b}));
+            try list.append(t.allocator, .{ .name = names.getLast(), .dtype = "BF16", .shape = &.{ 1, 32 }, .data = std.mem.sliceAsBytes(&w) });
+        }
+        try writeTestSafetensors(io, tmp.dir, "consolidated.safetensors", list.items);
+        var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
+        defer src.deinit();
+        try t.expectEqualStrings("consolidated.safetensors", src.shards[0]);
+        if (p.ok) try src.checkNemochonkScaleGroups(t.allocator) else try t.expectError(error.PartialWeightScales, src.checkNemochonkScaleGroups(t.allocator));
     }
 }

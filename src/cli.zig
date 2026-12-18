@@ -1987,7 +1987,7 @@ fn treeEntryDescends(kind: std.Io.File.Kind) bool {
 }
 
 fn isModelDir(io: std.Io, dir: *std.Io.Dir) bool {
-    const st = dir.statFile(io, "config.json", .{}) catch return false;
+    const st = dir.statFile(io, "config.json", .{}) catch dir.statFile(io, "params.json", .{}) catch return false;
     return st.kind == .file;
 }
 

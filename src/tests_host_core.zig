@@ -87,6 +87,7 @@ test {
     _ = @import("update.zig");
     _ = @import("pack_stamp.zig");
     _ = @import("checkpoint_catalog.zig");
+    _ = @import("fp8_grid.zig");
     _ = @import("hf_pull.zig");
     _ = @import("pull_chunks.zig");
     _ = @import("ngram_header.zig");

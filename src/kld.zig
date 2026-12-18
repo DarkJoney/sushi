@@ -657,7 +657,9 @@ pub const Out = struct {
     }
 };
 
-fn promptIds(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture_mod.Prompt) ![]u32 {
+/// A prompt's ids as a `kld` run scores it: its own `prompt_ids`, else its text tokenized (templated unless
+/// `--no-template`).
+pub fn promptIds(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture_mod.Prompt) ![]u32 {
     if (p.ids) |ids| return allocator.dupe(u32, ids);
     const text = p.text;
     if (opts.no_template) return l.tok.encodeRequest(allocator, text);

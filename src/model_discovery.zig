@@ -78,11 +78,7 @@ const ConfigPeek = union(enum) {
 fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_name: []const u8) ConfigPeek {
     var sub = dir.openDir(io, entry_name, .{}) catch return .missing_or_unparseable;
     defer sub.close(io);
-    var file = sub.openFile(io, "config.json", .{}) catch return .missing_or_unparseable;
-    defer file.close(io);
-    var rbuf: [4096]u8 = undefined;
-    var rs = file.reader(io, &rbuf);
-    const bytes = rs.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024)) catch return .missing_or_unparseable;
+    const bytes = arch_config.readConfigFile(io, allocator, sub, .limited(4 * 1024 * 1024)) catch return .missing_or_unparseable;
     defer allocator.free(bytes);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .missing_or_unparseable;
     defer parsed.deinit();
@@ -306,7 +302,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
+        .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
@@ -877,8 +873,7 @@ fn checkModelDir(
     sub: std.Io.Dir,
     log_name: []const u8,
 ) ModelCheck {
-    const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
-    if (!has_config) return .not_model;
+    if (!arch_config.hasConfigFile(io, allocator, sub)) return .not_model;
     const state = pack_state.ofDir(io, sub, log_name);
     if (!state.loadable()) {
         log.info("[discovery] skip {s}: {s}\n", .{ log_name, state.reason() });
@@ -1173,9 +1168,7 @@ pub fn ropeFacts(cfg: std.json.ObjectMap) RopeFacts {
 
 /// The RoPE of the config.json at `abs_path`; `native` 0 when it cannot be read.
 pub fn readRopeFacts(io: std.Io, allocator: std.mem.Allocator, abs_path: []const u8) RopeFacts {
-    const path = std.fmt.allocPrint(allocator, "{s}/config.json", .{trimTrailingSlash(abs_path)}) catch return .{};
-    defer allocator.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 * 1024 * 1024)) catch return .{};
+    const bytes = arch_config.readConfigPath(io, allocator, trimTrailingSlash(abs_path), .limited(4 * 1024 * 1024)) catch return .{};
     defer allocator.free(bytes);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return .{};
     defer parsed.deinit();

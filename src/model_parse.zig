@@ -29,15 +29,7 @@ pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
-    const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
-    defer allocator.free(path);
-
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
-    defer file.close(io);
-
-    var read_buf: [4096]u8 = undefined;
-    var reader_state = file.reader(io, &read_buf);
-    const content = try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
+    const content = try arch_config.readConfigPath(io, allocator, model_dir, .limited(10 * 1024 * 1024));
     defer allocator.free(content);
 
     var config = try parseConfigText(io, allocator, model_dir, content);

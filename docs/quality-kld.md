@@ -195,6 +195,67 @@ Refused by name: a quantized latent,
 - `head-in.f32` (on by default, 16 KB a token / ~16 GB per 1M tokens at `hidden=4096`; opt out via `SUSHI_STEP5_HEAD_ROWS=0|false|off` or `--no-head-rows`, or set `SUSHI_STEP5_CAPTURE_LEAN=1` to write only tokens, windows, fixture, layout, and `head-in.f32` while skipping per-layer MLP rows, routes, and Grams; mode is bound into the manifest).
 - Refused by name (`step5_kld_capture.accepts`): quantized KV (`Step5LayerMajorNeedsBf16Kv`), `--tokens` other than 1 (`Step5LayerMajorNeedsOneRow`), `--hidden-out`, `--imatrix-windows`, `SUSHI_IMATRIX_OUT`, and template / `--mtp` / non-zero wired margin (`Step5CaptureNeedsLosslessStreaming`).
 
+<a id="nemochonk-kld"></a>
+### NemoChonk
+
+The teacher is the original checkpoint through the torch reference of the upstream model math
+(`tests/dump_nemochonk_fixtures.py`, on the CPU): MXFP4 experts dequantized exactly, BF16 dense weights snapped to their
+FP8 grid, and the checkpoint's FP8 sparse-attention cache. The reference has no KV cache, so it does not generate: capture
+Sushi's own greedy continuation first, then `tests/nemochonk_kld_teacher.py` scores it with one reference forward per
+prompt and writes a fixture `kld compare` reads:
+
+```sh
+MODEL="$SUSHI_MODELS_DIR/NemoChonk-Nano-95B-A7B-Preview"
+sushi kld capture --model "$MODEL" --prompts standard4 --tokens 48 --out nemochonk-sushi-self
+python3 tests/nemochonk_kld_teacher.py --model "$MODEL" --capture nemochonk-sushi-self --out nemochonk-upstream-teacher
+sushi kld compare --model <checkpoint or pack> --fixture nemochonk-upstream-teacher --json <out>.json
+```
+
+- The script needs `torch`, `safetensors` and `mistral_common`. It checks every prompt's ids against mistral_common's
+  own rendering (`kld` renders the chat template at the template's default effort, `high`; a `--no-template` capture
+  matches the raw text) and stops on a mismatch. Reruns skip prompts already written. standard4 x 48 tokens takes about
+  6 minutes; `--prompts <jsonl>` takes `prompt_ids` + `continuation_ids` lines instead of a capture.
+- The self-capture is a fixture too: score later engine changes (packs, STQ experts, MTP) against it to separate
+  engine drift from the reference gap.
+- Teacher and student both keep the checkpoint's FP8 cache. Refused by name before load (`nemochonk_kld.refuse`):
+  `--kv-quant` other than `off` or `8` (the engine default, which leaves the cache as is; `NemoChonkKvQuantUnsupported`), `--qwen-gdn 16` (`NemoChonkHasNoQwenGdnState`), `SUSHI_HIDDEN_OUT`
+  (`NemoChonkHiddenCaptureUnsupported`) and `SUSHI_IMATRIX_OUT` (`NemoChonkImatrixCaptureUnsupported`; the experts'
+  calibration is the capture below).
+- The original checkpoint served by Sushi against this teacher (standard4 x 48, FP8 cache): mean KLD 0.00086 nats,
+  worst position 0.0128, NLL 0.290, the continuation top-1 at 192/192 (the teacher's own argmax agrees at 191/192).
+
+<a id="nemochonk-calib"></a>
+#### NemoChonk calibration capture
+
+`sushi kld capture --layer-major` on a raw NemoChonk checkpoint (`src/nemochonk/nemochonk_calib.zig`) records what
+`bento pack --experts-mode stq --capture <out>/calib` rounds the routed experts against
+([encoder](encoder.md#nemochonk)). Every prompt runs from a fresh request through the eager forward in 2048-token
+chunks (the serving start width), the experts streamed as a served request streams them; no logits are kept, so
+`--tokens` is not read. For every MoE block `BB`, `<out>/calib/` holds:
+
+| file | holds |
+|---|---|
+| `mlp-in-BB.bf16` | each token's routed experts' input: the latent `down(shortcut)` row, `[tokens, latent]` bf16, exactly as the experts read it |
+| `route-BB.u16` | each token's top-k expert ids, `[tokens, top_k]` |
+| `nemochonk-calib.json` | schema, the SHA-256 of the checkpoint's `params.json`, experts, top-k, latent width, token and prompt counts; written last |
+
+```sh
+sushi kld capture --model "$MODEL" --prompts "$CALIB_PROMPTS" --out nemochonk-calib --layer-major --no-template
+bento pack --model "$MODEL" --out nemochonk-e3 --experts-mode stq --experts-k 3 --capture nemochonk-calib/calib
+```
+
+- The capture is written to `calib.partial/` and renamed to `calib/` after its manifest, so a `calib/` is always whole;
+  an existing `calib/` is refused (`NemoChonkCalibExists`) and an interrupted capture starts over.
+- Refused by name: a model folder without `params.json` (`NemoChonkCalibNeedsRawCheckpoint`: the encoder rounds the raw
+  checkpoint's experts), `--mtp` (`NemoChonkCalibMtpUnsupported`), and `--batch-windows`, `--imatrix-windows`,
+  `--pause-file`, `--no-head-rows` (`NemoChonkCalibFlagUnsupported`); the teacher refusals above apply too.
+- Sizes: 1.5 KB a token per MoE block at release (28 blocks: ~44 KB a token, ~1.4 GB per 32k tokens).
+- Measured (release checkpoint, 16 windows of 2048 tokens, 8 of `prose_pride_and_prejudice.txt` and 8 of the encoder's
+  `calib/code.txt`, BOS first): the capture took 58 s; the K2.5 PAIR1 expert pack took about 200 s a block (the same
+  as against the identity), with 7408 of 28672 banks under 64 routed rows kept at the identity. Against the upstream
+  teacher above (standard4 x 48, FP8 cache): mean KLD 0.0367, top-1 182/192, NLL 0.330, against the identity-Hessian
+  K2.5 pack's 0.0423, 178/192, 0.360.
+
 <a id="dsv41-capture"></a>
 ### DeepSeek-V4.1 calibration capture (layer-major)
 

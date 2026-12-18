@@ -7,7 +7,9 @@ const effort = @import("../effort.zig");
 
 /// A chat template the arch serves instead of the one in the checkpoint (which does not parse in the engine), and the
 /// atom an image becomes when that template reads `content` as a string.
-pub const Pin = struct { template: []const u8, image_placeholder: ?[]const u8 = null };
+/// `bos_token`/`eos_token` set: the template's specials, so a pack without `tokenizer_config.json` still chats (the
+/// template renders its own BOS; no BOS is prepended).
+pub const Pin = struct { template: []const u8, image_placeholder: ?[]const u8 = null, bos_token: ?[]const u8 = null, eos_token: ?[]const u8 = null };
 
 fn faceOf(comptime tag: registry.Tag) type {
     return registry.Chat(tag);

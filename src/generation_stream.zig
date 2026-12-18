@@ -532,7 +532,13 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     next.cached_tokens = 0;
     next.max_tokens = left;
     next.sampling = continuationSampling(allocator, tok, r, prompt, params.sampling, force);
-    const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) == null) try tok.encode(allocator, think_tags.BARE_THINK_CLOSER) else try allocator.alloc(u32, 0);
+    // The closer the reply reads as `</think>`: its one token where the model has one (Mistral's `[/THINK]` spells no `</think>`).
+    const bridge = if (think_tags.indexOfThinkCloseTag(reading, text, 0) != null)
+        try allocator.alloc(u32, 0)
+    else if (request_arm.thinkCloserId(allocator, tok)) |id|
+        try allocator.dupe(u32, &.{id})
+    else
+        try tok.encode(allocator, think_tags.BARE_THINK_CLOSER);
     errdefer allocator.free(bridge);
     const cont = try sch.replaceForContinuation(slot, next);
     log.info("  [thought] ended its turn inside its thought: continued once after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });

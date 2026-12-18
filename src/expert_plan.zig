@@ -98,6 +98,7 @@ pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{}
 /// `expertBytesFor` with the rest of what the store bills, computed purely in memory from `catalog` (zero shard FDs).
 pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
+        .mxfp4_w12 => return .{ .expert_bytes = mxfp4W12ExpertBytes(geometry) },
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
@@ -107,9 +108,17 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
     }
 }
 
+/// One two-projection MXFP4 expert: `w1 [inter, hidden]` and `w2 [hidden, inter]`, each 4-bit codes plus one u8 scale
+/// per 32 values.
+pub fn mxfp4W12ExpertBytes(geometry: Geometry) u64 {
+    const weights = 2 * @as(u64, geometry.hidden) * geometry.intermediate;
+    return weights / 2 + weights / 32;
+}
+
 /// `expertBytesFor` with the rest of what the store bills, read from the store the engine will open.
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
+        .mxfp4_w12 => return .{ .expert_bytes = mxfp4W12ExpertBytes(geometry) },
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {

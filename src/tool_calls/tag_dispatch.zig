@@ -1,11 +1,12 @@
 //! Top-level multi-dialect tool-call scan loop and dialect dispatch.
-//! Rank 5 in the `chat-parse-layer` DAG (may import L0..L2, `json_repair` Rank 3, and `xml_hermes` Rank 4).
+//! Rank 5 in the `chat-parse-layer` DAG (may import L0..L2, `json_repair` Rank 3, `xml_hermes` and `mistral_args` Rank 4).
 const std = @import("std");
 const reply_tags = @import("../reply_tags.zig");
 const tool_syntax = @import("../tool_syntax.zig");
 const tool_reading = @import("../tool_reading.zig");
 const json_repair = @import("json_repair.zig");
 const xml_hermes = @import("xml_hermes.zig");
+const mistral_args = @import("mistral_args.zig");
 const Dialect = tool_syntax.Dialect;
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 const jsonIsValidObject = tool_syntax.jsonIsValidObject;
@@ -144,6 +145,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // GLM's bare `<tool_call>NAME<arg_key>…` format is tried before the generic `<tool` scan, which would misread
     // its non-JSON arg_key/arg_value body; when a family above it matched, the generic scan is skipped but the
     // shared safety net at the bottom still runs. The function-tag dialect reads the generic scan first.
+    if (dialect == .mistral_args) try mistral_args.appendCalls(reading, allocator, effective_text, &calls, false, reply_reading == .call_token);
     if (dialect != .function_tag) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
     const generic_start = calls.items.len;
     var saw_non_hermes_tool_body = false;
@@ -152,6 +154,11 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         const rel = std.mem.indexOf(u8, effective_text[search_pos..], "<tool") orelse break;
         const after_tool = search_pos + rel + "<tool".len;
         if (after_tool >= effective_text.len) break;
+        // A Mistral call's `[ARGS]` object is no Hermes body: its own parser reads it below.
+        if (mistral_args.opensAt(effective_text, search_pos + rel)) {
+            search_pos = after_tool;
+            continue;
+        }
 
         // Reject anything that isn't actually a tool open tag — the char
         // right after `<tool` must be `>`, whitespace, or `_` (suffix coming).
@@ -517,6 +524,8 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             }
         }
     }
+
+    if (calls.items.len == 0 and dialect != .mistral_args) try mistral_args.appendCalls(reading, allocator, effective_text, &calls, dialect != null, false);
 
     // Inferred `<invoke>` runs last among the tag families: a native call can carry
     // invoke-shaped text inside a value.

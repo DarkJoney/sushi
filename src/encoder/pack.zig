@@ -776,7 +776,8 @@ fn sidecarWanted(name: []const u8, kind: std.Io.File.Kind) bool {
     if ((kind != .file and kind != .sym_link) or name.len == 0 or name[0] == '.') return false;
     const skip_suffix = [_][]const u8{ ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".orig-262k" };
     for (skip_suffix) |suf| if (std.mem.endsWith(u8, name, suf)) return false;
-    if (std.mem.eql(u8, name, "config.json") or std.mem.eql(u8, name, "model.safetensors.index.json")) return false;
+    // A source's shard index (Hugging Face's or Mistral's consolidated one) names shards a pack does not hold.
+    if (std.mem.eql(u8, name, "config.json") or std.mem.endsWith(u8, name, ".safetensors.index.json")) return false;
     return true;
 }
 

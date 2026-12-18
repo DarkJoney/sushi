@@ -346,9 +346,9 @@ pub fn Checked(comptime surface: Surface) type {
             return self.number(key) orelse 0;
         }
 
-        /// The request's `min_p`: absent is 0, off.
-        pub fn minP(self: Self) f32 {
-            return self.number("min_p") orelse 0;
+        /// The request's `min_p`; null when the body omits it.
+        pub fn minP(self: Self) ?f32 {
+            return self.number("min_p");
         }
 
         /// The first positive token budget among the surface's spellings, so an absent, null or 0 one (the app's
